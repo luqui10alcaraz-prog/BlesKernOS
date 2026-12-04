@@ -18,9 +18,13 @@ p.add_argument('--out', type=Path, required=True)
 p.add_argument('--launch-delay',type=int,default=3,help='seconds after desktop startup; use 10 to avoid overlapping the idle report')
 p.add_argument('--program',action='append',help='existing ports/wine/tests C test name; may repeat')
 p.add_argument('--smp', type=int, default=2, choices=[1,2,4])
+p.add_argument('--accel', choices=('kvm','tcg'), default='kvm')
+p.add_argument('--cpu', help='default: host with KVM or pentium3 with TCG')
+p.add_argument('--ram', type=int, default=1536, help='guest memory in MiB')
 p.add_argument('--base', type=Path, default=root/'build/bleskernos-ata-user.img')
 a = p.parse_args()
 if not 0 <= a.launch_delay <= 600:p.error('--launch-delay must be between 0 and 600')
+if a.ram <= 0:p.error('--ram must be positive')
 out = a.out.resolve()
 out.mkdir(parents=True, exist_ok=True)
 image = out/'test.img'
@@ -69,7 +73,8 @@ editor.finish()
 (out/'inputs.json').write_text(json.dumps({str(path.relative_to(root)):hashlib.sha256(path.read_bytes()).hexdigest() for path in [root/'kernel/linux/i386_futex.inc',root/'build/kernel.bin',*[root/f'ports/wine/tests/{name}.c' for name in programs]]},indent=2)+'\n')
 run(sys.executable, 'ports/tinyx/scripts/build-stage2-kernel.py', image,
     '--launcher', '/WINEGATE/bin/futex-suite.ELF', '--launch-delay', str(a.launch_delay))
-command = ['qemu-system-i386', '-accel', 'kvm', '-cpu', 'host', '-smp', str(a.smp), '-m', '1536',
+cpu = a.cpu or ('host' if a.accel == 'kvm' else 'pentium3')
+command = ['qemu-system-i386', '-accel', a.accel, '-cpu', cpu, '-smp', str(a.smp), '-m', str(a.ram),
            '-drive', f'file={image},format=raw,if=ide', '-vga', 'vmware', '-display', 'none',
            '-serial', f'file:{out}/serial.log', '-nodefaults', '-no-reboot', '-no-shutdown']
 process = subprocess.Popen(command, stderr=(out/'qemu.log').open('w'))

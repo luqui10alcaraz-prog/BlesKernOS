@@ -59,6 +59,7 @@ typedef struct { uint32_t depth_page_count, depth_offset, depth_pitch, width, he
 static union { uint32_t align; unsigned char bytes[2048]; } memory;
 static struct { unsigned char *vram; } g_r1283d;
 '''
+code += 'static void r128_vram_write_barrier(void){}\n'
 code += extract('kernel/drivers/graphics/ati_rage128_3d_dvr.c', 'static void r1283d_clear_depth(')
 code += r'''
 int main(void) {

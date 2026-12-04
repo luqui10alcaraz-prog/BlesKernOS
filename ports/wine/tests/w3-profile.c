@@ -6,10 +6,14 @@
 
 typedef struct {
     uint64_t cycles;
+#ifndef W3_PROFILE_COMPACT
     uint64_t maximum;
+#endif
     uint32_t calls;
     uint32_t bytes;
+#ifndef W3_PROFILE_COMPACT
     uint32_t sizes[5];
+#endif
 } w3p_stat_t;
 
 static w3p_stat_t w3p_stats[W3P_LIMIT];
@@ -33,13 +37,17 @@ void w3p_record(uint32_t id, uint64_t started, uint32_t bytes) {
     w3p_stat_t *stat = &w3p_stats[id];
     stat->calls++;
     stat->cycles += elapsed;
+#ifndef W3_PROFILE_COMPACT
     if (elapsed > stat->maximum) stat->maximum = elapsed;
+#endif
     stat->bytes += bytes;
+#ifndef W3_PROFILE_COMPACT
     if (bytes) {
         uint32_t bin = bytes < 512U ? 0U : bytes <= 4096U ? 1U :
                        bytes <= 16384U ? 2U : bytes <= 65536U ? 3U : 4U;
         stat->sizes[bin]++;
     }
+#endif
 }
 
 void w3p_dump(void) {
@@ -53,9 +61,13 @@ void w3p_dump(void) {
         const w3p_stat_t *s = &w3p_stats[i];
         if (!s->calls) continue;
         uint32_t ms = total ? (uint32_t)((s->cycles * elapsed_ms) / total) : 0U;
+#ifdef W3_PROFILE_COMPACT
+        kprintf("[W3P] id=%u n=%u ms=%u bytes=%u\n", i, s->calls, ms, s->bytes);
+#else
         uint32_t max_ms = total ? (uint32_t)((s->maximum * elapsed_ms) / total) : 0U;
         kprintf("[W3P] id=%u n=%u ms=%u max_ms=%u bytes=%u bins=%u,%u,%u,%u,%u\n",
                 i, s->calls, ms, max_ms, s->bytes,
                 s->sizes[0], s->sizes[1], s->sizes[2], s->sizes[3], s->sizes[4]);
+#endif
     }
 }

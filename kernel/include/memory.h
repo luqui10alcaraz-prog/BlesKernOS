@@ -69,7 +69,8 @@ size_t mm_heap_size(void);
  * contiguous RAM region before the general heap is created, so their identity
  * addresses are supervisor-only and safe as backing for per-process mappings.
  * The allocator currently returns contiguous runs because paging_process_map()
- * consumes contiguous physical backing. */
+ * consumes contiguous physical backing. Every successful allocation is
+ * cleared before it is returned, including frames that were previously used. */
 bool mm_vm_frame_alloc(uint32_t page_count, uint32_t *physical_out);
 void mm_vm_frame_free(uint32_t physical_address, uint32_t page_count);
 uint32_t mm_vm_frame_total_pages(void);
@@ -85,6 +86,10 @@ bool mm_register_kernel_mmio(uint32_t address, uint32_t length);
 void *mm_alloc_guarded_stack(uint32_t requested_size, bool user_stack,
                              void **allocation_out,
                              uint32_t *usable_size_out);
+/* Supervisor-only guarded storage: unlike a stack it may be smaller than
+ * 16 KiB. Release with mm_free_guarded_stack using the returned token. */
+void *mm_alloc_guarded_storage(uint32_t requested_size, void **allocation_out,
+                               uint32_t *usable_size_out);
 void mm_free_guarded_stack(void *allocation, void *stack,
                            uint32_t usable_size);
 

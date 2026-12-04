@@ -38,7 +38,11 @@ static bool publish_gpu_frame(gui_desktop_t *desktop,gui_window_t *window,const 
         window->gpu_view_width!=width || window->gpu_view_height!=height ||
         window->gpu_view_rect.x!=r->bounds.x || window->gpu_view_rect.y!=r->bounds.y ||
         window->gpu_view_rect.w!=r->bounds.w || window->gpu_view_rect.h!=r->bounds.h;
-    if(!gui_gpu_compositor_publish_viewport(window,source,(uint16_t)width,(uint16_t)height))return false;
+    if(r->operation==VISION_IPC_VIDEO_FRAME) {
+        if(window->owner_pid!=r->process_id || width>2048U || height>2048U)return false;
+        source=gui_gpu_compositor_publish_video_source(window,source,r->process_id,(uint16_t)width,(uint16_t)height);
+        if(!source)return false;
+    } else if(!gui_gpu_compositor_publish_viewport(window,source,(uint16_t)width,(uint16_t)height))return false;
     window->gpu_view_surface=source;window->gpu_view_width=(uint16_t)width;
     window->gpu_view_height=(uint16_t)height;window->gpu_view_rect=r->bounds;
     window->gpu_view_visible=true;window->gpu_view_frame_dirty=true;
@@ -103,7 +107,8 @@ void vision_windows_dispatch(gui_desktop_t *desktop) {
             }
         } else if(window) {
             switch(request.operation) {
-            case VISION_IPC_GPU_FRAME:result=publish_gpu_frame(desktop,window,&request);break;
+            case VISION_IPC_GPU_FRAME:
+            case VISION_IPC_VIDEO_FRAME:result=publish_gpu_frame(desktop,window,&request);break;
             case VISION_IPC_GPU_CLEAR:
                 gui_gpu_compositor_clear_viewport(window);
                 window->gpu_view_surface=0U;window->gpu_view_width=window->gpu_view_height=0U;

@@ -26,6 +26,12 @@ PAYLOADS={
  '/SYSTEM/PROGRAMS/FILE.BEX':'build/programs/filebrowser.o',
  '/SYSTEM/SERVICES/VISION.BEX':'build/system/services/vision.o',
  '/SYSTEM/SERVICES/PRINTSPL.BEX':'build/system/services/printspool.o',
+ '/SYSTEM/SERVICES/LAND.BEX':'build/system/services/land.o',
+ '/SYSTEM/SERVICES/LANFILES.BEX':'build/system/services/lanfiles.o',
+ '/SYSTEM/CONTROL/NETWORK.CPL':'build/system/control/network.o',
+ '/SYSTEM/PROGRAMS/NETWORK_NEIGHBORHOOD.BEX':'build/programs/network_neighborhood.o',
+ '/ICONS/NETWORK.BMP':'assets/icons/NETWORK.BMP',
+ '/SYSTEM/DRIVERS/NETSTACK.DVR':'build/system/drivers/NETSTACK.DVR',
  '/SYSTEM/TESTS/NATIVE/RING3PROXY.BEX':'build/programs/ring3proxy.o',
  '/SYSTEM/CONTROL/CONTROL.BEX':'build/system/control/control_panel.o',
  '/SYSTEM/CONTROL/SYSTEM.CPL':'build/system/control/system.o',
@@ -59,16 +65,17 @@ def prepare(base,output):
    editor.update('/SYSTEM/USER/CONFIG/DESKTOP.INI',desktop)
    try:associations=editor.contents('/ASSOC.INI')
    except FileNotFoundError:associations=(ROOT/'config/desktop/Associations.INI').read_bytes()
-   associations=b'\n'.join(line for line in associations.splitlines() if not line.upper().startswith((b'NETWORK.CPL=',b'DEFAULT_APPS.CPL=')))+b'\n'
+   associations=b'\n'.join(line for line in associations.splitlines() if not line.upper().startswith(b'DEFAULT_APPS.CPL='))+b'\n'
    for key,icon in [(b'EVENT_VIEWER.BEX',b'ABOUT'),(b'DEFRAG.BEX',b'DEVICES'),(b'VIEWER.BEX',b'IMAGE')]:
     if not any(line.upper().startswith(key+b'=') for line in associations.splitlines()):associations=associations.rstrip()+b'\n'+key+b'=/ICONS/'+icon+b'.BMP\n'
    for ext in [b'BKV',b'AVI',b'MPG',b'MPEG']:
     if not any(line.upper().startswith(ext+b'=') for line in associations.splitlines()):associations+=ext+b'=/ICONS/IMAGE.BMP|/SYSTEM/PROGRAMS/VIEWER.BEX\n'
+   if not any(line.upper().startswith(b'LAN=') for line in associations.splitlines()):associations+=b'LAN=/ICONS/NETWORK.BMP|/SYSTEM/PROGRAMS/NETWORK_NEIGHBORHOOD.BEX\n'
    editor.update('/ASSOC.INI',associations)
    try:
     readme=editor.contents('/SYSTEM/SDK/README.TXT');editor.update('/SYSTEM/SDK/README.TXT',re.sub(rb'public API \d+',b'public API 37',readme))
    except FileNotFoundError:pass
-   editor.remove("/SYSTEM/CONTROL/NETWORK.CPL");editor.remove("/SYSTEM/CONTROL/DEFAULT_APPS.CPL")
+   editor.remove("/SYSTEM/CONTROL/DEFAULT_APPS.CPL")
    editor.finish()
   finally:
    if not editor.fd.closed:editor.fd.close()

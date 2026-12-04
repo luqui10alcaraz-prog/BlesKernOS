@@ -32,7 +32,10 @@ s=s.replace('static bool w3p_enabled;','static bool w3p_enabled=true;\nstatic vo
 s=s.replace('uint64_t elapsed = w3p_clock() - started;','uint64_t now=w3p_clock();w3p_last_clock=now;\n    uint64_t elapsed = now - started;')
 copy=out/'w3-profile.c';copy.write_text(s);obj=copy.with_suffix('.o')
 cmd=next(c.copy() for c in commands if 'kernel/api/syscall.c' in c and '-c' in c)
-cmd[cmd.index('-c')+1]=str(copy);cmd[cmd.index('-o')+1]=str(obj);cmd.insert(1,'-DW3_PROFILE=1');subprocess.run(cmd,cwd=root,check=True)
+cmd[cmd.index('-c')+1]=str(copy);cmd[cmd.index('-o')+1]=str(obj)
+# Keep the counter array below the boot stack without changing the linker map.
+cmd[1:1]=['-DW3_PROFILE=1','-DW3_PROFILE_COMPACT=1']
+subprocess.run(cmd,cwd=root,check=True)
 cmd=next(c.copy() for c in commands if c[0]=='ld' and 'build/kernel.elf' in c)
 cmd=[replacements.get(token,token) for token in cmd];cmd[cmd.index('-o')+1]=str(out/'kernel.elf');cmd.insert(cmd.index('-o'),str(obj));subprocess.run(cmd,cwd=root,check=True)
 subprocess.run(['objcopy','-O','binary',str(out/'kernel.elf'),str(out/'kernel.bin')],check=True)

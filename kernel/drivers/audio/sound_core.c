@@ -1,6 +1,9 @@
 #include "../../include/sound.h"
 
 static const sound_driver_ops_t *g_sound_driver;
+static const sound_driver_ops_t *g_stream_driver;
+static bool (*g_stream_write)(const int16_t *, uint32_t, uint8_t, uint32_t *);
+static uint32_t (*g_stream_played)(void);
 static uint8_t g_sound_master_volume = SOUND_DEFAULT_MASTER_VOLUME;
 
 bool sound_register_driver(const sound_driver_ops_t *ops) {
@@ -44,6 +47,25 @@ bool sound_pcm_available(void) {
 }
 bool sound_pcm_is_busy(void) {
     return g_sound_driver && g_sound_driver->pcm_is_busy();
+}
+bool sound_register_stream(const sound_driver_ops_t *owner,
+        bool (*write)(const int16_t *, uint32_t, uint8_t, uint32_t *),
+        uint32_t (*played)(void)) {
+    if (!owner || owner != g_sound_driver || !write || !played) return false;
+    g_stream_write = write;
+    g_stream_played = played;
+    g_stream_driver = owner;
+    return true;
+}
+bool sound_stream_available(void) {
+    return g_stream_driver && g_stream_driver == g_sound_driver;
+}
+bool sound_stream_write(const int16_t *samples, uint32_t frames, uint32_t *end) {
+    return sound_stream_available() &&
+        g_stream_write(samples, frames, g_sound_master_volume, end);
+}
+uint32_t sound_stream_played(void) {
+    return sound_stream_available() ? g_stream_played() : 0;
 }
 bool sound_has_sb16(void) {
     return g_sound_driver && g_sound_driver->has_sb16();

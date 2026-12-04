@@ -13,6 +13,9 @@
 
 bool paging_process_borrow(uint32_t parent, uint32_t child);
 bool paging_init(void);
+bool paging_cache_init_cpu(void);
+/* Boot-only, validated prefetchable framebuffer pages; registers stay UC. */
+bool paging_kernel_framebuffer_wc(uint32_t address, uint32_t length);
 bool paging_is_enabled(void);
 uint32_t paging_fault_address(void);
 
@@ -109,6 +112,9 @@ bool paging_pager_reserve(uint32_t process_id,uint32_t requested,uint32_t length
 uint32_t paging_pager_entry(uint32_t pid,uint32_t address);
 bool paging_pager_replace(uint32_t pid,uint32_t address,uint32_t frame,bool present);
 bool paging_pager_replace_cow(uint32_t pid,uint32_t address,uint32_t frame,bool present,bool cow);
+/* Caller serializes pager state and retains ownership of expected_frame even
+ * on failure. Success acknowledges revocation on every CPU using this CR3. */
+bool paging_pager_write_protect(uint32_t pid,uint32_t address,uint32_t expected_frame);
 bool paging_pager_adopt(uint32_t pid,uint32_t address,uint32_t length);
 uint32_t paging_process_owner(uint32_t pid);
 bool paging_memory_pages(uint32_t pid,uint32_t *mapped,uint32_t *resident,

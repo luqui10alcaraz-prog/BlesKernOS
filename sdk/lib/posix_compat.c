@@ -1,3 +1,4 @@
+#include "bleskernos_version.h"
 #include "bleskernos_api.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -97,7 +98,7 @@ static void append_number(char**out,size_t*left,int value,int width){char b[12];
 size_t strftime(char*d,size_t capacity,const char*f,const struct tm*t){static const char*months[]={"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};static const char*days[]={"Sun","Mon","Tue","Wed","Thu","Fri","Sat"};char*out=d;size_t left=capacity;if(!d||!capacity||!f||!t)return 0;while(*f&&left>1){if(*f++!='%'){*out++=f[-1];left--;continue;}char c=*f++;if(c=='Y')append_number(&out,&left,t->tm_year+1900,4);else if(c=='m')append_number(&out,&left,t->tm_mon+1,2);else if(c=='d')append_number(&out,&left,t->tm_mday,2);else if(c=='H')append_number(&out,&left,t->tm_hour,2);else if(c=='M')append_number(&out,&left,t->tm_min,2);else if(c=='S')append_number(&out,&left,t->tm_sec,2);else if(c=='b')append_text(&out,&left,months[t->tm_mon]);else if(c=='a')append_text(&out,&left,days[t->tm_wday]);else if(c=='%'){*out++='%';left--;}else{*out++='%';left--;if(left>1){*out++=c;left--;}}}*out=0;return *f?0:(size_t)(out-d);}
 int gettimeofday(struct timeval*v,void*z){struct timespec t;(void)z;if(!v){errno=EFAULT;return-1;}if(clock_gettime(CLOCK_REALTIME,&t)<0)return-1;v->tv_sec=t.tv_sec;v->tv_usec=t.tv_nsec/1000;return 0;}
 
-int uname(struct utsname*u){if(!u){errno=EFAULT;return-1;}memset(u,0,sizeof(*u));strcpy(u->sysname,"BlesKernOS");strcpy(u->nodename,"bleskernos");strcpy(u->release,"0.9");strcpy(u->version,"POSIX ABI 15 Ring 3");strcpy(u->machine,"i686");return 0;}
+int uname(struct utsname*u){if(!u){errno=EFAULT;return-1;}memset(u,0,sizeof(*u));strcpy(u->sysname,"BlesKernOS");strcpy(u->nodename,"bleskernos");strcpy(u->release,BLESKERNOS_VERSION);strcpy(u->version,"POSIX ABI 15 Ring 3");strcpy(u->machine,"i686");return 0;}
 int gethostname(char*n,unsigned int length){const char*h="bleskernos";if(!n||length<=strlen(h)){errno=EINVAL;return-1;}strcpy(n,h);return 0;}
 long sysconf(int name){if(name==_SC_ARG_MAX)return 2048;if(name==_SC_CHILD_MAX)return 31;if(name==_SC_CLK_TCK)return 100;if(name==_SC_OPEN_MAX)return 64;if(name==_SC_PAGESIZE)return 4096;if(name==_SC_NPROCESSORS_ONLN)return(long)bk_proc_cpu_count();errno=EINVAL;return-1;}
 

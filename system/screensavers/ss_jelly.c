@@ -17,6 +17,8 @@ static bool ss_jelly_input(const gui_event_t *event) {
         event->type==GUI_EVENT_MOUSE_WHEEL);
 }
 
+#include "ss_jelly_fixed.h"
+
 static bool ss_jelly_event(gui_program_t *program,gui_desktop_t *desktop,const gui_event_t *event) {
     ss_jelly_state *state=program->state;(void)desktop;
     if(!ss_jelly_input(event))return false;
@@ -87,6 +89,13 @@ void bleskernos_program_main(gui_desktop_t *desktop) {
         if(task && task->process_id!=owner && task->state!=TASK_UNUSED && task->state!=TASK_ZOMBIE &&
            !bk_runtime_strcmp(task->name,"SSJELLY.SCV"))return;
     }
+    bk_jelly_settings_t settings;
+    bk_jelly_load(&settings);
+    gfx_info_t video={0};
+    if(!bk_gfx_info(&video) || !ss_jelly_use_native(video.mode,gfx3d_capabilities())) {
+        ss_jelly_fixed_run(desktop,&settings);
+        return;
+    }
     ss_jelly_state *state=bk_sys_alloc_zero(sizeof(*state));
     if(!state)return;
     state->desktop=desktop;state->owner=owner;
@@ -96,8 +105,6 @@ void bleskernos_program_main(gui_desktop_t *desktop) {
     if(height>480U){width=width*480U/height;height=480U;}
     if(width<160U)width=160U;
     if(height<90U)height=90U;
-    bk_jelly_settings_t settings;
-    bk_jelly_load(&settings);
     snprintf(state->arguments,sizeof(state->arguments),
              "--bkg-screensaver --bkg-jellies=%u --bkg-variety=%u --size %ux%u",
              settings.count,settings.variation,width,height);

@@ -4,6 +4,7 @@
 #include "kernel/include/perfmon.h"
 #include "kernel/include/vision_ipc.h"
 #include "kernel/include/system_sounds.h"
+#include "vision_cadence.h"
 
 /* Driver information crosses the boundary by value, never as a supervisor
  * BSS pointer. The syscall presenter owns hardware access and mode changes. */
@@ -19,7 +20,8 @@ void vision_native_frames_dispatch(gui_desktop_t *desktop);
 gui_rect_t deskbar_clock_rect(const gui_desktop_t *desktop);
 static bool initialized;
 static gui_event_queue_t events;
-static uint32_t last_clock,last_paint,generation;
+static uint32_t last_clock,generation;
+static vision_cadence_t cadence;
 #include "vision_pacing_trace.h"
 
 bool vision_engine_step(gui_desktop_t *desktop) {
@@ -40,7 +42,7 @@ bool vision_engine_step(gui_desktop_t *desktop) {
 #endif
     VISION_ENGINE_FRAME_HOOK();
     if(!initialized) {
-        gui_event_init(&events);last_clock=frame.ticks;last_paint=frame.ticks;
+        gui_event_init(&events);last_clock=frame.ticks;cadence.tick=frame.ticks;
         generation=0U;initialized=true;
         uint16_t cs;__asm__ volatile("mov %%cs,%0":"=r"(cs));
         kprintf("[VISION:ENGINE] compositor y ventanas CPL=%u\n",cs&3U);
@@ -62,6 +64,9 @@ bool vision_engine_step(gui_desktop_t *desktop) {
     if(gui_compositor_tick_cursor(desktop,frame.ticks) ||
        gui_desktop_tick_minimize_animation(desktop,frame.ticks))needs_paint=true;
     if(frame.paint_generation!=generation && !gui_desktop_has_dirty(desktop))gui_desktop_invalidate_all(desktop);
+    /* Wake dirty clients on every loop, rather than spending the next
+     * presentation period just requesting pixels for the following frame. */
+    gui_desktop_prepare_window_content(desktop);
     uint32_t hz=frame.frequency?frame.frequency:100U;
     if(frame.ticks-last_clock>=hz) {
         last_clock=frame.ticks;
@@ -75,12 +80,13 @@ bool vision_engine_step(gui_desktop_t *desktop) {
     }
     needs_paint=needs_paint || gui_desktop_has_dirty(desktop);
     uint32_t fps=compat_mode_gui_target_fps();if(!fps)fps=30U;
-    uint32_t interval=hz/fps;if(!interval)interval=1U;
+    if(fps>hz)fps=hz;
     uint32_t paint_tick=bk_sys_ticks();
+    vision_cadence_update(&cadence,paint_tick,hz,fps);
 #ifdef VISION_PACING_TRACE
     if(pacing.owner && !pacing_alive(desktop))pacing_flush();
 #endif
-    if((needs_paint || bk_vision_native_pending()) && paint_tick-last_paint>=interval) {
+    if((needs_paint || bk_vision_native_pending()) && vision_cadence_due(&cadence,hz)) {
         /* Copy the latest completed capture only when its desktop frame is
          * due, so producer wakeups cannot flood the GPU with unseen copies. */
         vision_native_frames_dispatch(desktop);
@@ -92,6 +98,11 @@ bool vision_engine_step(gui_desktop_t *desktop) {
             uint32_t trace_presentations=gui_compositor_gpu_content_presentations();
 #endif
             uint64_t started=perfmon_scope_begin();
+            /* Events/dispatch above may have requested this very repaint.
+             * Acknowledge them at paint entry, not at frame_begin: otherwise
+             * the next loop treats them as fresh unbounded desktop damage.
+             * Requests arriving during paint remain pending. */
+            frame.paint_generation=bk_vision_paint_generation();
             gui_desktop_paint(desktop);
             perfmon_scope_end(PERF_SCOPE_GUI_FRAME,started);
 #ifdef VISION_PACING_TRACE
@@ -107,12 +118,16 @@ bool vision_engine_step(gui_desktop_t *desktop) {
             /* Keep the scheduled cadence rather than adding dispatch/render
              * lateness to every following frame. Skip missed periods; never
              * accumulate a burst of catch-up repaints after an idle/slow frame. */
-            last_paint+=((paint_tick-last_paint)/interval)*interval;
+            cadence.credit%=hz;
         }
     }
     bool dirty=gui_desktop_has_dirty(desktop);
     bk_vision_frame_end();
     uint32_t idle=compat_mode_gui_idle_hz();if(!idle)idle=50U;
-    bk_vision_ipc_wait(dirty?1U:(hz/idle?hz/idle:1U));
+    /* Rendering itself can cross the next deadline. Account for that time
+     * before sleeping; IPC and input still wake the server immediately. */
+    vision_cadence_update(&cadence,bk_sys_ticks(),hz,fps);
+    bk_vision_ipc_wait(dirty?vision_cadence_wait(&cadence,hz,fps):
+                      (hz/idle?hz/idle:1U));
     return true;
 }

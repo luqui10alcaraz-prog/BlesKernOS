@@ -45,12 +45,17 @@ typedef struct {
 } PACKED dhcp_packet_t;
 
 static uint8_t g_ip[4], g_mask[4], g_gateway[4], g_dns[4];
+static uint32_t g_dns_secondary_word;
 static uint8_t g_mac[6];
-static uint8_t g_arp_ip[4], g_arp_mac[6];
-static bool g_configured, g_arp_valid;
+static bool g_configured;
+#define ARP_CACHE_SIZE 8U
+typedef struct { uint8_t ip[4], mac[6]; bool valid; uint32_t learned_tick; } arp_cache_entry_t;
+static arp_cache_entry_t g_arp_cache[ARP_CACHE_SIZE];
+static uint32_t g_arp_next;
+static volatile uint32_t g_arp_lock;
 static volatile uint8_t g_dhcp_type;
 static uint8_t g_dhcp_offer[4], g_dhcp_server[4];
-static uint8_t g_dhcp_mask[4], g_dhcp_gateway[4], g_dhcp_dns[4];
+static uint8_t g_dhcp_mask[4], g_dhcp_gateway[4], g_dhcp_dns[4], g_dhcp_dns_secondary[4];
 static uint32_t g_dhcp_xid;
 static volatile uint32_t g_dhcp_busy;
 static volatile uint8_t g_dhcp_phase; /* 1=selecting, 2=requesting, 0=inactive */
@@ -91,6 +96,86 @@ static void net_spin_lock(volatile uint32_t *lock) {
 static void net_spin_unlock(volatile uint32_t *lock) {
     __sync_lock_release(lock);
 }
+static void arp_cache_clear(void) {
+    net_spin_lock(&g_arp_lock);
+    kmemset(g_arp_cache,0,sizeof(g_arp_cache)); g_arp_next=0;
+    net_spin_unlock(&g_arp_lock);
+}
+static bool arp_cache_lookup(const uint8_t ip[4], uint8_t mac[6]) {
+    bool found=false;
+    uint32_t now=pit_get_ticks(), hz=pit_get_frequency_hz();
+    uint32_t lifetime=(hz && hz <= 0xFFFFFFFFU/60U) ? hz*60U : 6000U;
+    net_spin_lock(&g_arp_lock);
+    for (uint32_t i=0;i<ARP_CACHE_SIZE;i++) {
+        if (g_arp_cache[i].valid && (uint32_t)(now-g_arp_cache[i].learned_tick)>=lifetime)
+            g_arp_cache[i].valid=false;
+        if (g_arp_cache[i].valid && !kmemcmp(g_arp_cache[i].ip,ip,4)) {
+            kmemcpy(mac,g_arp_cache[i].mac,6); found=true; break;
+        }
+    }
+    net_spin_unlock(&g_arp_lock);
+    return found;
+}
+static void arp_cache_learn(const uint8_t ip[4], const uint8_t mac[6]) {
+    uint32_t selected=ARP_CACHE_SIZE;
+    if (!(ip[0]|ip[1]|ip[2]|ip[3])) return;
+    net_spin_lock(&g_arp_lock);
+    for (uint32_t i=0;i<ARP_CACHE_SIZE;i++) {
+        if (g_arp_cache[i].valid && !kmemcmp(g_arp_cache[i].ip,ip,4)) { selected=i; break; }
+        if (!g_arp_cache[i].valid && selected==ARP_CACHE_SIZE) selected=i;
+    }
+    if (selected==ARP_CACHE_SIZE) { selected=g_arp_next; g_arp_next=(g_arp_next+1U)%ARP_CACHE_SIZE; }
+    kmemcpy(g_arp_cache[selected].ip,ip,4); kmemcpy(g_arp_cache[selected].mac,mac,6);
+    g_arp_cache[selected].learned_tick=pit_get_ticks();
+    g_arp_cache[selected].valid=true;
+    net_spin_unlock(&g_arp_lock);
+}
+/* Traffic from an already resolved peer confirms that its existing mapping
+ * is still in use. Never create or change a mapping from an IPv4 frame. */
+static void arp_cache_touch(const uint8_t ip[4],const uint8_t mac[6]) {
+    uint32_t now=pit_get_ticks(),hz=pit_get_frequency_hz();
+    uint32_t lifetime=(hz && hz<=0xffffffffU/60U) ? hz*60U : 6000U;
+    net_spin_lock(&g_arp_lock);
+    for(uint32_t i=0;i<ARP_CACHE_SIZE;i++)
+        if(g_arp_cache[i].valid && (uint32_t)(now-g_arp_cache[i].learned_tick)<lifetime &&
+           !kmemcmp(g_arp_cache[i].ip,ip,4) && !kmemcmp(g_arp_cache[i].mac,mac,6)) {
+            g_arp_cache[i].learned_tick=now;break;
+        }
+    net_spin_unlock(&g_arp_lock);
+}
+/* A directly connected peer with a current ARP entry must send its TCP reset
+ * from that link-layer address. In particular, a NAT attached to a shared
+ * Ethernet hub can emit a reset impersonating the peer's IPv4 address from the
+ * NAT's own MAC. Do not apply this check to routed peers or unknown mappings:
+ * ARP is mutable and is not authentication. */
+static bool tcp_reset_wrong_local_mac(const uint8_t ip[4],const uint8_t mac[6]) {
+    uint8_t expected[6];bool mask_nonzero=false;
+    if(!g_configured)return false;
+    for(uint32_t i=0;i<4;i++) {
+        if(g_mask[i])mask_nonzero=true;
+        if((ip[i]&g_mask[i])!=(g_ip[i]&g_mask[i]))return false;
+    }
+    return mask_nonzero && arp_cache_lookup(ip,expected) && kmemcmp(mac,expected,6)!=0;
+}
+static bool stack_set_secondary_dns(const uint8_t address[4]) {
+    if (!address) return false;
+    uint32_t value = ((uint32_t)address[0] << 24) | ((uint32_t)address[1] << 16) |
+                     ((uint32_t)address[2] << 8) | address[3];
+    net_spin_lock(&g_dns_lock);
+    if (__atomic_load_n(&g_dns_secondary_word, __ATOMIC_RELAXED) != value) {
+        __atomic_store_n(&g_dns_secondary_word, value, __ATOMIC_RELEASE);
+        kmemset(g_dns_cache,0,sizeof(g_dns_cache));
+    }
+    net_spin_unlock(&g_dns_lock);
+    return true;
+}
+static bool stack_get_secondary_dns(uint8_t address[4]) {
+    if (!address) return false;
+    uint32_t value = __atomic_load_n(&g_dns_secondary_word, __ATOMIC_ACQUIRE);
+    address[0] = (uint8_t)(value >> 24); address[1] = (uint8_t)(value >> 16);
+    address[2] = (uint8_t)(value >> 8); address[3] = (uint8_t)value;
+    return true;
+}
 
 typedef enum {
     TCP_CLOSED = 0, TCP_ALLOCATED, TCP_SYN_SENT, TCP_ESTABLISHED,
@@ -120,17 +205,47 @@ typedef struct {
 
 #define UDP_HANDLE_BASE 0x100
 #define UDP_RECEIVE_SIZE 1472U
+#define UDP_QUEUE_SIZE 4U
+typedef struct {
+    uint8_t data[UDP_RECEIVE_SIZE], ip[4];
+    uint16_t length, port;
+} udp_datagram_t;
 typedef struct {
     bool used, connected;
-    uint16_t local_port, remote_port, receive_port;
-    uint8_t remote_ip[4], receive_ip[4];
-    uint8_t receive[UDP_RECEIVE_SIZE];
-    volatile uint16_t receive_length;
+    uint16_t local_port, remote_port;
+    uint8_t remote_ip[4];
+    uint8_t receive_head;
+    volatile uint8_t receive_count;
+    udp_datagram_t receive[UDP_QUEUE_SIZE];
 } udp_socket_t;
 
 static tcp_socket_t g_sockets[NET_SOCKET_MAX];
 static udp_socket_t g_udp_sockets[NET_SOCKET_MAX];
 static uint16_t g_next_ephemeral = 49152U;
+
+/* Called with g_udp_buffer_lock held. Full queues drop the new datagram,
+ * preserving the ordering and boundaries of the datagrams already queued. */
+static bool udp_queue_push(udp_socket_t *socket, const uint8_t *data, uint16_t length,
+                           const uint8_t source[4], uint16_t port) {
+    if (socket->receive_count >= UDP_QUEUE_SIZE) return false;
+    udp_datagram_t *d=&socket->receive[(socket->receive_head+socket->receive_count)%UDP_QUEUE_SIZE];
+    if (length>UDP_RECEIVE_SIZE) length=UDP_RECEIVE_SIZE;
+    kmemcpy(d->data,data,length); kmemcpy(d->ip,source,4);
+    d->port=port; d->length=length; socket->receive_count++;
+    return true;
+}
+static int32_t udp_queue_pop(udp_socket_t *socket, uint8_t address[4], uint16_t *port,
+                             void *data, uint32_t capacity) {
+    if (!socket->receive_count) return -1;
+    udp_datagram_t *d=&socket->receive[socket->receive_head];
+    uint32_t take=d->length<capacity ? d->length : capacity;
+    kmemcpy(data,d->data,take);
+    if (address) kmemcpy(address,d->ip,4);
+    if (port) *port=d->port;
+    socket->receive_head=(uint8_t)((socket->receive_head+1U)%UDP_QUEUE_SIZE);
+    socket->receive_count--;
+    return (int32_t)take;
+}
 
 static bool refresh_device_mac(void) {
     net_info_t info;
@@ -200,14 +315,18 @@ static void arp_send(uint16_t operation, const uint8_t target_ip[4],
 
 static bool arp_resolve(const uint8_t ip[4], uint8_t mac[6], uint32_t milliseconds) {
     uint32_t start, limit;
-    if (g_arp_valid && bytes_equal(g_arp_ip, ip, 4)) { kmemcpy(mac, g_arp_mac, 6); return true; }
-    g_arp_valid = false;
+    if (arp_cache_lookup(ip,mac)) return true;
+    kprintf("[ETHDIAG] ARP request %u.%u.%u.%u timeout_ms=%u\n",ip[0],ip[1],ip[2],ip[3],milliseconds);
     arp_send(1, ip, NULL);
     start = pit_get_ticks(); limit = timeout_ticks(milliseconds);
     while ((uint32_t)(pit_get_ticks() - start) < limit) {
-        if (g_arp_valid && bytes_equal(g_arp_ip, ip, 4)) { kmemcpy(mac, g_arp_mac, 6); return true; }
+        if (arp_cache_lookup(ip,mac)) {
+            kprintf("[ETHDIAG] ARP reply %u.%u.%u.%u elapsed_ticks=%u\n",ip[0],ip[1],ip[2],ip[3],pit_get_ticks()-start);
+            return true;
+        }
         wait_one_tick();
     }
+    kprintf("[ETHDIAG] ARP timeout %u.%u.%u.%u\n",ip[0],ip[1],ip[2],ip[3]);
     return false;
 }
 
@@ -394,13 +513,19 @@ static int dns_query_once(const uint8_t server[4], const char *hostname,
     g_dns_ready = false;
     g_dns_done = false;
     g_dns_cname[0] = '\0';
-    if (!udp_send(server, g_dns_port, 53U, query, length, false)) return 0;
-    start = pit_get_ticks(); limit = timeout_ticks(timeout_ms);
-    while ((uint32_t)(pit_get_ticks() - start) < limit && !g_dns_done)
-        wait_one_tick();
-    if (g_dns_ready) {
-        kmemcpy(address, g_dns_answer, 4);
-        return 1;
+    /* UDP requests and ARP resolution can be lost independently. Retry
+     * within the server's budget instead of immediately abandoning it. */
+    limit = timeout_ticks(timeout_ms / 2U);
+    for (uint8_t attempt = 0; attempt < 2U; attempt++) {
+        if (!udp_send(server, g_dns_port, 53U, query, length, false)) continue;
+        start = pit_get_ticks();
+        while ((uint32_t)(pit_get_ticks() - start) < limit && !g_dns_done)
+            wait_one_tick();
+        if (g_dns_ready) {
+            kmemcpy(address, g_dns_answer, 4);
+            return 1;
+        }
+        if (g_dns_done) break;
     }
     return g_dns_done && g_dns_cname[0] ? 2 : 0;
 }
@@ -429,13 +554,19 @@ static bool stack_resolve(const char *hostname, uint8_t address[4],
             oldest = i;
     }
     kstrcpy(current, hostname);
-    per_try = timeout_ms / 3U;
+    uint8_t secondary[4];
+    stack_get_secondary_dns(secondary);
+    uint8_t servers=ip_zero(secondary) ? 3U : 4U;
+    per_try = timeout_ms / servers;
     if (per_try < 500U) per_try = 500U;
-    for (uint8_t server_index = 0; server_index < 3U; server_index++) {
-        const uint8_t *server = server_index == 0U
-                              ? g_dns : fallbacks[server_index - 1U];
+    for (uint8_t server_index = 0; server_index < servers; server_index++) {
+        const uint8_t *server = server_index == 0U ? g_dns :
+            servers==4U && server_index==1U ? secondary :
+            fallbacks[server_index-(servers==4U ? 2U : 1U)];
+        kprintf("[ETHDIAG] DNS server=%u.%u.%u.%u timeout_ms=%u\n",server[0],server[1],server[2],server[3],per_try);
         for (uint8_t cname_depth = 0; cname_depth < 4U; cname_depth++) {
             int result = dns_query_once(server, current, address, per_try);
+            kprintf("[ETHDIAG] DNS result=%d server=%u.%u.%u.%u\n",result,server[0],server[1],server[2],server[3]);
             if (result == 1) { resolved = true; goto done; }
             if (result != 2 || kstrlen(g_dns_cname) >= sizeof(current)) break;
             kstrcpy(current, g_dns_cname);
@@ -526,12 +657,13 @@ static bool dhcp_send(uint8_t message_type, bool request) {
 static void dhcp_receive(const uint8_t *payload, uint16_t length) {
     const dhcp_packet_t *dhcp = (const dhcp_packet_t *)payload;
     const uint8_t *option, *end; uint8_t type = 0;
-    uint8_t mask[4], gateway[4], dns[4], server[4] = {0};
+    uint8_t mask[4], gateway[4], dns[4], dns_secondary[4], server[4] = {0};
     if (!g_dhcp_phase || length < 240U || dhcp->op != 2 ||
         dhcp->htype != 1 || dhcp->hlen != 6 || be32(dhcp->xid) != g_dhcp_xid ||
         be32(dhcp->magic) != DHCP_MAGIC || !bytes_equal(dhcp->chaddr, g_mac, 6)) return;
     kmemcpy(mask,g_dhcp_mask,4); kmemcpy(gateway,g_dhcp_gateway,4);
     kmemcpy(dns,g_dhcp_dns,4);
+    kmemcpy(dns_secondary,g_dhcp_dns_secondary,4);
     option = dhcp->options; end = payload + length;
     while (option < end) {
         uint8_t code = *option++;
@@ -543,7 +675,11 @@ static void dhcp_receive(const uint8_t *payload, uint16_t length) {
         if (code == 53U && size == 1U) type = option[0];
         else if (code == 1U && size == 4U) kmemcpy(mask, option, 4);
         else if (code == 3U && size >= 4U && !(size & 3U)) kmemcpy(gateway, option, 4);
-        else if (code == 6U && size >= 4U && !(size & 3U)) kmemcpy(dns, option, 4);
+        else if (code == 6U && size >= 4U && !(size & 3U)) {
+            kmemcpy(dns,option,4);
+            if (size>=8U) kmemcpy(dns_secondary,option+4,4);
+            else kmemset(dns_secondary,0,4);
+        }
         else if (code == 54U && size == 4U) kmemcpy(server, option, 4);
         option += size;
     }
@@ -556,6 +692,7 @@ static void dhcp_receive(const uint8_t *payload, uint16_t length) {
     }
     kmemcpy(g_dhcp_mask,mask,4); kmemcpy(g_dhcp_gateway,gateway,4);
     kmemcpy(g_dhcp_dns,dns,4);
+    kmemcpy(g_dhcp_dns_secondary,dns_secondary,4);
     if (type == 2U) {
         kmemcpy(g_dhcp_offer,dhcp->yiaddr,4); kmemcpy(g_dhcp_server,server,4);
     }
@@ -627,6 +764,7 @@ static void tcp_receive(const ipv4_header_t *ip, const uint8_t *segment,
             socket->state = TCP_SYN_RECEIVED;
             socket->listener = (int8_t)listener;
             socket->pending = -1;
+            socket->peer = -1; /* This child uses Ethernet, not a loopback peer. */
             g_sockets[listener].pending = (int8_t)child;
             tcp_send_segment(socket, TCP_FLAG_SYN | TCP_FLAG_ACK, NULL, 0,
                              socket->send_unacknowledged);
@@ -635,6 +773,9 @@ static void tcp_receive(const ipv4_header_t *ip, const uint8_t *segment,
     }
     if (!socket) return;
     if (tcp->flags & TCP_FLAG_RST) {
+        if(socket->state==TCP_SYN_SENT) {
+            if(!(tcp->flags&TCP_FLAG_ACK) || acknowledgment!=socket->send_next)return;
+        } else if(sequence!=socket->receive_next)return;
         socket->reset = true;
         socket->state = TCP_CLOSED;
         return;
@@ -699,7 +840,7 @@ static void netstack_receive(const uint8_t *frame, uint16_t length) {
         if (length < sizeof(*eth) + sizeof(*arp)) return;
         arp = (const arp_packet_t *)(frame + sizeof(*eth));
         if (be16(arp->htype) != 1U || be16(arp->ptype) != ETH_IPV4 || arp->hlen != 6 || arp->plen != 4) return;
-        kmemcpy(g_arp_ip, arp->spa, 4); kmemcpy(g_arp_mac, arp->sha, 6); g_arp_valid = true;
+        arp_cache_learn(arp->spa,arp->sha);
         if (be16(arp->operation) == 1U && g_configured && bytes_equal(arp->tpa, g_ip, 4))
             arp_send(2, arp->spa, arp->sha);
         return;
@@ -712,9 +853,15 @@ static void netstack_receive(const uint8_t *frame, uint16_t length) {
         if ((ip->version_ihl >> 4) != 4U || header_length < 20U || ip_length < header_length ||
             sizeof(*eth) + ip_length > length || checksum(ip, header_length) != 0U) return;
         if (g_configured && !bytes_equal(ip->destination, g_ip, 4) && !ip_broadcast(ip->destination)) return;
+        arp_cache_touch(ip->source,eth->src);
         payload = (const uint8_t *)ip + header_length; payload_length = (uint16_t)(ip_length - header_length);
         if (ip->protocol == IP_ICMP) icmp_receive(ip, payload, payload_length);
-        else if (ip->protocol == IP_TCP) tcp_receive(ip, payload, payload_length);
+        else if (ip->protocol == IP_TCP) {
+            if(payload_length>=sizeof(tcp_header_t) &&
+               (((const tcp_header_t *)payload)->flags&TCP_FLAG_RST) &&
+               tcp_reset_wrong_local_mac(ip->source,eth->src))return;
+            tcp_receive(ip, payload, payload_length);
+        }
         else if (ip->protocol == IP_UDP && payload_length >= sizeof(udp_header_t)) {
             const udp_header_t *udp = (const udp_header_t *)payload;
             uint16_t udp_length = be16(udp->length);
@@ -733,15 +880,12 @@ static void netstack_receive(const uint8_t *frame, uint16_t length) {
                     udp_socket_t *socket = &g_udp_sockets[i];
                     uint16_t data_length;
                     if (!socket->used || socket->local_port != destination ||
-                        socket->receive_length) continue;
+                        socket->receive_count == UDP_QUEUE_SIZE) continue;
                     if (socket->connected && (socket->remote_port != source ||
                         !bytes_equal(socket->remote_ip, ip->source, 4))) continue;
                     data_length = (uint16_t)(udp_length - sizeof(*udp));
                     if (data_length > UDP_RECEIVE_SIZE) data_length = UDP_RECEIVE_SIZE;
-                    kmemcpy(socket->receive, payload + sizeof(*udp), data_length);
-                    kmemcpy(socket->receive_ip, ip->source, 4);
-                    socket->receive_port = source;
-                    socket->receive_length = data_length;
+                    (void)udp_queue_push(socket,payload+sizeof(*udp),data_length,ip->source,source);
                     break;
                 }
                 net_spin_unlock(&g_udp_buffer_lock);
@@ -755,7 +899,7 @@ static bool stack_configure(const uint8_t address[4], const uint8_t mask[4],
     if (!refresh_device_mac() || !address || !mask || !gateway || !dns || ip_zero(address)) return false;
     kmemcpy(g_ip, address, 4); kmemcpy(g_mask, mask, 4);
     kmemcpy(g_gateway, gateway, 4); kmemcpy(g_dns, dns, 4);
-    g_configured = true; g_arp_valid = false; return true;
+    g_configured = true; arp_cache_clear(); return true;
 }
 
 static bool dhcp_wait_phase(uint8_t message, bool request, uint8_t expected,
@@ -764,14 +908,22 @@ static bool dhcp_wait_phase(uint8_t message, bool request, uint8_t expected,
     do {
         uint32_t elapsed=pit_get_ticks()-start;
         if(elapsed>=next) {
-            (void)dhcp_send(message,request);
+            bool sent=dhcp_send(message,request);
+            kprintf("[ETHDIAG] DHCP %s xid=%x elapsed_ticks=%u send=%s\n",
+                    request ? "REQUEST" : "DISCOVER",g_dhcp_xid,elapsed,sent ? "queued" : "failed");
             next=elapsed+interval;
             if(interval<timeout_ticks(4000U))interval*=2U;
         }
-        if(g_dhcp_type==expected)return true;
-        if(g_dhcp_type==6U)return false;
+        if(g_dhcp_type==expected) {
+            kprintf("[ETHDIAG] DHCP %s received elapsed_ticks=%u server=%u.%u.%u.%u offer=%u.%u.%u.%u\n",
+                    request ? "ACK" : "OFFER",elapsed,g_dhcp_server[0],g_dhcp_server[1],g_dhcp_server[2],g_dhcp_server[3],
+                    g_dhcp_offer[0],g_dhcp_offer[1],g_dhcp_offer[2],g_dhcp_offer[3]);
+            return true;
+        }
+        if(g_dhcp_type==6U){kprintf("[ETHDIAG] DHCP NAK\n");return false;}
         wait_one_tick();
     } while((uint32_t)(pit_get_ticks()-start)<limit);
+    kprintf("[ETHDIAG] DHCP %s timeout ticks=%u\n",request ? "ACK" : "OFFER",limit);
     return g_dhcp_type==expected;
 }
 
@@ -782,7 +934,7 @@ static bool stack_dhcp(uint32_t timeout_ms) {
     uint32_t phase_limit=timeout_ticks(timeout_ms/2U);
     kmemset(g_ip,0,4); g_configured=false; g_dhcp_type=0;
     kmemset(g_dhcp_mask,0,4); kmemset(g_dhcp_gateway,0,4);
-    kmemset(g_dhcp_dns,0,4); kmemset(g_dhcp_server,0,4);
+    kmemset(g_dhcp_dns,0,4); kmemset(g_dhcp_dns_secondary,0,4); kmemset(g_dhcp_server,0,4);
     g_dhcp_xid=0xB1E50000U ^ pit_get_ticks() ^ ((uint32_t)g_mac[4]<<8) ^ g_mac[5];
     g_dhcp_phase=1U;
     if(!dhcp_wait_phase(1,false,2U,phase_limit))goto done;
@@ -790,6 +942,7 @@ static bool stack_dhcp(uint32_t timeout_ms) {
     if(!dhcp_wait_phase(3,true,5U,phase_limit))goto done;
     if(ip_zero(g_dhcp_mask))g_dhcp_mask[0]=g_dhcp_mask[1]=g_dhcp_mask[2]=255;
     ok=stack_configure(g_dhcp_offer,g_dhcp_mask,g_dhcp_gateway,g_dhcp_dns);
+    if (ok) ok=stack_set_secondary_dns(g_dhcp_dns_secondary);
 done:
     g_dhcp_phase=0;
     __sync_lock_release(&g_dhcp_busy);
@@ -1124,26 +1277,26 @@ static int32_t stack_socket_receivefrom(int handle, uint8_t address[4], uint16_t
                                         void *data, uint32_t capacity,
                                         uint32_t timeout_ms) {
     udp_socket_t *socket;
-    uint32_t start, limit, take;
+    uint32_t start, limit;
     if (!udp_socket_valid(handle) || !data || !capacity) return -1;
     socket = &g_udp_sockets[handle - UDP_HANDLE_BASE];
     start = pit_get_ticks(); limit = timeout_ticks(timeout_ms);
-    while (!socket->receive_length) {
+    while (!socket->receive_count) {
         if ((uint32_t)(pit_get_ticks() - start) >= limit) return 0;
         wait_one_tick();
     }
     net_spin_lock(&g_udp_buffer_lock);
-    take = socket->receive_length < capacity ? socket->receive_length : capacity;
-    kmemcpy(data, socket->receive, take);
-    if (address) kmemcpy(address, socket->receive_ip, 4);
-    if (port) *port = socket->receive_port;
-    socket->receive_length = 0;
+    if (!socket->used || !socket->receive_count) {
+        net_spin_unlock(&g_udp_buffer_lock);
+        return -1;
+    }
+    int32_t take=udp_queue_pop(socket,address,port,data,capacity);
     net_spin_unlock(&g_udp_buffer_lock);
-    return (int32_t)take;
+    return take;
 }
 
 static bool stack_socket_readable(int handle) {
-    if (udp_socket_valid(handle)) return g_udp_sockets[handle - UDP_HANDLE_BASE].receive_length != 0;
+    if (udp_socket_valid(handle)) return g_udp_sockets[handle - UDP_HANDLE_BASE].receive_count != 0;
     if (!socket_valid(handle)) return false;
     if (g_sockets[handle].state == TCP_LISTEN) {
         int child = g_sockets[handle].pending;
@@ -1329,7 +1482,8 @@ static uint32_t stack_socket_snapshot(bk_socket_info_t *out,uint32_t capacity) {
     for(uint32_t i=0;i<NET_SOCKET_MAX && count<capacity;i++) {
         udp_socket_t *s=&g_udp_sockets[i];if(!s->used)continue;
         bk_socket_info_t *p=&out[count++];kmemset(p,0,sizeof(*p));
-        p->handle=i+UDP_HANDLE_BASE;p->type=NET_SOCKET_UDP;p->state=1;p->pending=s->receive_length;
+        p->handle=i+UDP_HANDLE_BASE;p->type=NET_SOCKET_UDP;p->state=1;
+        p->pending=s->receive_count ? s->receive[s->receive_head].length : 0;
         p->local_port=s->local_port;p->remote_port=s->remote_port;kmemcpy(p->remote_ip,s->remote_ip,4);
     }
     net_spin_unlock(&g_udp_buffer_lock);return count;
@@ -1344,11 +1498,12 @@ static const net_stack_ops_t g_ops = {
 };
 static bool netstack_init(void) {
     if (!network_register_stack(&g_ops)) return false;
+    network_register_secondary_dns(stack_set_secondary_dns,stack_get_secondary_dns);
     network_register_socket_inspector(stack_socket_snapshot);
     netdev_set_rx_handler(netstack_receive);
     kprintf("  [NET] Ethernet/ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP instalado\n"); return true;
 }
-static void netstack_shutdown(void) { network_register_socket_inspector(NULL); netdev_set_rx_handler(NULL); network_unregister_stack(&g_ops); }
+static void netstack_shutdown(void) { network_register_secondary_dns(NULL,NULL); network_register_socket_inspector(NULL); netdev_set_rx_handler(NULL); network_unregister_stack(&g_ops); }
 const bk_driver_module_t *bleskernos_driver_query(void) {
     static const bk_driver_module_t module = { BK_DRIVER_ABI_VERSION, sizeof(bk_driver_module_t), 1U, 0U,
         "netstack-ipv4", "Ethernet, ARP, IPv4, ICMP, UDP y DHCP", netstack_init, netstack_shutdown };

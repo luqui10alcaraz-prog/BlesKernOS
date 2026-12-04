@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Boot an isolated disposable clone and measure idle RAM or exercise native apps/colors."""
-import argparse,json,re,socket,subprocess,sys,time,zlib
+import argparse,json,re,socket,subprocess,sys,time,zlib,struct
 from pathlib import Path
 from hashlib import sha256
 from PIL import Image
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT/'tools'))
 from bfs4_update import Editor
+import bfs4
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--base',type=Path,default=ROOT/'build/bleskernos-ata-user.img')
 p.add_argument('--kernel-bin',type=Path,default=ROOT/'build/kernel.bin',help='isolated kernel for A/B regression tests')
@@ -18,7 +19,7 @@ swap_choice.add_argument('--swap',action='store_true',help='attach a freshly for
 swap_choice.add_argument('--swap-file',action='store_true',help='reserve a swap file inside the isolated system disk')
 p.add_argument('--smoke',action='store_true')
 p.add_argument('--vision-fault',action='store_true',help='install a test-only Vision that faults while holding frame locks')
-p.add_argument('--fixture',choices=['ram','preferences','benchmark','idle','quake','swap','runtime','filesystem','vision','vm','hardening','network','audio','driverimports','printing','framebuffer','usbinput','printerfamily'],default='ram')
+p.add_argument('--fixture',choices=['ram','raster','preferences','benchmark','gfxbench','idle','quake','swap','runtime','filesystem','vision','vm','hardening','network','confined','shares','lanregistry','audio','driverimports','printing','framebuffer','usbinput','printerfamily'],default='ram')
 p.add_argument('--runtime-case',type=int,choices=range(1,34),help='run one ABI case; default runs the complete suite')
 p.add_argument('--accel',default='tcg')
 p.add_argument('--cpu',default='qemu32,+rdrand')
@@ -33,19 +34,23 @@ p.add_argument('--audiodev',help='explicit QEMU audio backend, useful with -node
 p.add_argument('--cdrom',type=Path,help='attach an installer ISO read-only')
 p.add_argument('--installed',action='store_true',help='test the existing image without replacing its kernel')
 p.add_argument('--vga',default='std')
+p.add_argument('--boot-bpp',type=int,choices=[8,16,32],help='assemble an isolated Stage2 diagnostic profile')
 p.add_argument('--machine',default='pc')
 p.add_argument('--out',type=Path,default=ROOT/'tests/kernel/evidence/ram32-2026-10-10')
 a=p.parse_args()
+if a.boot_bpp and a.installed:p.error('--boot-bpp requires patching the isolated kernel/Stage2 image')
 if a.vision_fault and (a.installed or not a.smoke or a.fixture!='vision'):p.error('--vision-fault requires --smoke --fixture vision and a rebuilt image')
 tag=f'{a.ram}m-{a.vga}-'+('smoke' if a.smoke else 'idle')+('-before' if a.installed else '')
 marker='PREFTEST' if a.fixture=='preferences' else 'RAMTEST'
 if a.fixture=='benchmark':marker='BENCHTEST';tag+='-benchmark'
+if a.fixture=='gfxbench':marker='GFXBENCHTEST';tag+='-gfxbench'
 if a.fixture=='idle':marker='IDLETEST';tag+='-idle'
+if a.fixture=='raster':marker='RASTERTEST';tag+='-raster'
 if a.fixture=='preferences':tag+='-preferences'
 if a.fixture=='quake':marker='QUAKETEST';tag+='-quake'
 if a.fixture=='runtime':marker='RUNTIMETEST';tag+='-runtime'
 if a.fixture=='vm':marker='VMMETATEST';tag+='-vm'
-if a.fixture in ('network','audio','driverimports','printing','framebuffer','usbinput','printerfamily'):marker='DRIVERTEST';tag+='-'+a.fixture+'-'+a.network_device
+if a.fixture in ('network','confined','shares','lanregistry','audio','driverimports','printing','framebuffer','usbinput','printerfamily'):marker='DRIVERTEST';tag+='-'+a.fixture+'-'+a.network_device
 if a.fixture=='hardening':marker='HARDENINGTEST';tag+='-hardening'
 if a.runtime_case:
  assert a.fixture=='runtime','--runtime-case requires --fixture runtime'
@@ -53,15 +58,23 @@ if a.runtime_case:
 if a.fixture=='filesystem':marker='FSTEST';tag+='-filesystem'
 if a.fixture=='vision':marker='VISIONTEST';tag+='-vision'+('-fault' if a.vision_fault else '')
 if a.fixture=='swap':marker='SWAPTEST';tag+='-swap'+('-file' if a.swap_file else '-on' if a.swap else '-off')
+if a.boot_bpp:tag+='-bpp'+str(a.boot_bpp)
 out=a.out/tag;out.mkdir(parents=True,exist_ok=True)
 image=out/'test.img';sock=Path('/tmp/bk-ram-'+tag+'-'+format(zlib.crc32(str(a.out.resolve()).encode()),'x')+'.sock');sock.unlink(missing_ok=True)
 subprocess.run(['cp','--reflink=auto',str(a.base),str(image)],check=True)
 if not a.installed:
  if a.kernel_bin.resolve()==ROOT/'build/kernel.bin' and a.stage2_bin.resolve()==ROOT/'build/stage2.bin':
   subprocess.run(['make','build/stage2.bin'],cwd=ROOT,check=True)
+ stage_data=a.stage2_bin.read_bytes()
+ kernel=a.kernel_bin.read_bytes()
+ if a.boot_bpp:
+  profile=out/'stage2-profile.bin'
+  subprocess.run(['nasm','-f','bin','-DKERNEL_SECTORS='+str((len(kernel)+511)//512),
+                  '-DKERNEL_CHECKSUM='+str(sum(kernel)&0xffffffff),
+                  '-DVBE_BOOT_BPP='+str(a.boot_bpp),str(ROOT/'boot/stage2.asm'),'-o',str(profile)],check=True)
+  stage_data=profile.read_bytes();assert len(stage_data)==4096
  with image.open('r+b') as f:
-  f.seek(512);f.write(a.stage2_bin.read_bytes())
-  kernel=a.kernel_bin.read_bytes()
+  f.seek(512);f.write(stage_data)
   f.seek(9*512);f.write(kernel.ljust(1280*1024,b'\0'))
  e=Editor(image)
  for target,source in [('/SYSTEM/DRIVERS/PS2MOUSE.DVR','build/system/drivers/PS2MOUSE.DVR'),('/SYSTEM/SERVICES/VISION.BEX','build/system/services/vision.o'),('/SYSTEM/CONTROL/DISPLAY.CPL','build/system/control/display.o'),('/SYSTEM/CONTROL/MOUSE.CPL','build/system/control/mouse.o'),('/SYSTEM/PROGRAMS/FILE.BEX','build/programs/filebrowser.o'),('/SYSTEM/PROGRAMS/TEXTEDITOR.BEX','build/programs/texteditor.o'),('/SYSTEM/PROGRAMS/PROCESSMANAGER.BEX','build/programs/processmanager.o')]:
@@ -74,8 +87,8 @@ if not a.installed:
  e.finish()
 if a.smoke:
  obj=out/'ram_smoke.o'
- fixture_source={'ram':'ram_smoke.c','preferences':'display_preferences_smoke.c','benchmark':'perf_smoke.c','idle':'idle_smoke.c','quake':'quake_smoke.c','swap':'swap_smoke.c','runtime':'runtime_smoke.c','filesystem':'bfs4_smoke.c','vision':'vision_restart_smoke.c','vm':'vm_metadata_smoke.c','hardening':'kernel_hardening_smoke.c','network':'legacy_network_smoke.c','audio':'legacy_audio_smoke.c','driverimports':'legacy_import_smoke.c','printing':'legacy_print_smoke.c','framebuffer':'legacy_framebuffer_smoke.c','usbinput':'usb_input_smoke.c','printerfamily':'print_family_smoke.c'}[a.fixture]
- subprocess.run(['gcc','-m32','-march=pentium3','-mfpmath=387','-mno-sse','-mno-sse2','-ffreestanding','-fno-builtin','-nostdlib','-nostdinc','-Os','-fno-pic','-fno-pie','-fno-stack-protector','-I'+str(ROOT),'-I'+str(ROOT/'kernel/libc/include'),'-DRUNTIME_CASE='+str(a.runtime_case or 0),'-DNETWORK_VERIFY_DNS='+str(int(a.network_dns_test)),'-DVISION_EXPECT_FAULT='+str(int(a.vision_fault)),'-DSWAP_EXPECT_ENABLED='+str(int(a.swap or a.swap_file)),'-c',str(ROOT/'tests/userland'/fixture_source),'-o',str(obj)],check=True)
+ fixture_source={'ram':'ram_smoke.c','raster':'lowram_raster_smoke.c','preferences':'display_preferences_smoke.c','benchmark':'perf_smoke.c','gfxbench':'gfx_bench_smoke.c','idle':'idle_smoke.c','quake':'quake_smoke.c','swap':'swap_smoke.c','runtime':'runtime_smoke.c','filesystem':'bfs4_smoke.c','vision':'vision_restart_smoke.c','vm':'vm_metadata_smoke.c','hardening':'kernel_hardening_smoke.c','network':'legacy_network_smoke.c','confined':'confined_files_smoke.c','shares':'lan_shares_smoke.c','lanregistry':'lan_service_registration_smoke.c','audio':'legacy_audio_smoke.c','driverimports':'legacy_import_smoke.c','printing':'legacy_print_smoke.c','framebuffer':'legacy_framebuffer_smoke.c','usbinput':'usb_input_smoke.c','printerfamily':'print_family_smoke.c'}[a.fixture]
+ subprocess.run(['gcc','-m32','-march=pentium3','-mfpmath=387','-mno-sse','-mno-sse2','-ffreestanding','-fno-builtin','-nostdlib','-nostdinc','-Os','-fno-pic','-fno-pie','-fno-stack-protector','-I'+str(ROOT),'-I'+str(ROOT/'kernel/libc/include'),'-I'+str(ROOT/'sdk/include'),'-DRUNTIME_CASE='+str(a.runtime_case or 0),'-DNETWORK_VERIFY_DNS='+str(int(a.network_dns_test)),'-DVISION_EXPECT_FAULT='+str(int(a.vision_fault)),'-DSWAP_EXPECT_ENABLED='+str(int(a.swap or a.swap_file)),'-c',str(ROOT/'tests/userland'/fixture_source),'-o',str(obj)],check=True)
  gfx=out/'gfx_context_smoke.elf'
  subprocess.run(['gcc','-m32','-Os','-fno-pie','-no-pie','-fno-stack-protector','-fno-asynchronous-unwind-tables','-nostdlib','-static','-Wl,--build-id=none',str(ROOT/'tests/userland/gfx_context_smoke.c'),'-o',str(gfx)],check=True)
  if a.fixture=='runtime':
@@ -97,6 +110,17 @@ if a.smoke:
   subprocess.run(['gcc','-m32','-Os','-fno-pie','-no-pie','-fno-stack-protector','-fno-asynchronous-unwind-tables','-nostdlib','-static','-Wl,--build-id=none',str(ROOT/'tests/userland/vm_metadata_linux.c'),'-o',str(vm_elf)],check=True)
   e=Editor(image);e.update('/SYSTEM/PROGRAMS/VMMETA.ELF',vm_elf.read_bytes());e.finish()
  e=Editor(image);e.update('/SYSTEM/PROGRAMS/GFXALLOC.ELF',gfx.read_bytes());e.update('/SYSTEM/PROGRAMS/RAMTEST.BEX',obj.read_bytes())
+ if a.fixture=='lanregistry':e.update('/SYSTEM/SERVICES/LANFILES.BEX',(ROOT/'build/system/services/lanfiles.o').read_bytes())
+ if a.fixture=='confined':
+  e.mkdir('/TEMP/LAN-CONFINED/ROOT');e.mkdir('/TEMP/LAN-CONFINED/OUT');e.mkdir('/TEMP/LAN-CONFINED/ANCHOR')
+  e.update('/TEMP/LAN-CONFINED/ROOT/inside.txt',b'inside')
+  e.update('/TEMP/LAN-CONFINED/OUT/secret.txt',b'secret')
+  e.update('/TEMP/LAN-CONFINED/ANCHOR/original.txt',b'inside')
+  for name,target in [('link-in',b'inside.txt'),('link-out',b'/TEMP/LAN-CONFINED/OUT/secret.txt'),('link-dir',b'/TEMP/LAN-CONFINED/OUT'),('link-del',b'/TEMP/LAN-CONFINED/OUT/secret.txt')]:
+   path='/TEMP/LAN-CONFINED/ROOT/'+name;e.update(path,target)
+   inode=e.find(path);v=e.inodes[inode];v[3]=bfs4.MODE_LINK|0o777;v[28]=0
+   raw=bytearray(struct.pack(bfs4.INODE_FORMAT,*v));struct.pack_into('<I',raw,248,bfs4.crc(raw))
+   e.table[inode*256:(inode+1)*256]=raw
  if a.fixture=='quake':
   quake=ROOT/'extras/Quake-BlesKernOS-Standalone'
   e.mkdir('/QUAKE/ID1');e.update('/QUAKE/QUAKE.O',(quake/'build/QUAKE.O').read_bytes())
@@ -182,6 +206,12 @@ try:
  if a.smoke and a.fixture=='preferences':
   result['colors']=[{'wanted':int(w),'actual':int(c)} for w,c in re.findall(r'PREFTEST:DEPTH\] wanted=(\d+) actual=(\d+)',log)]
   assert log.count('[VISION:PREFS] applied')>=2,'Vision did not consume desktop preferences'
+ if a.fixture=='gfxbench':
+  names=['CPU-RAM-fill','CPU-RAM-copy','CPU-RAM-scroll-between-buffers','CPU-RAM-triangle-Z16']
+  result['gfxbench_timing_resolved']=all(re.search(r'\[GFXBENCH\] '+re.escape(name)+r' status=PASS iterations=\d+ wall_us=[1-9]\d*',log) for name in names)
+  result['gfxbench_route_verified']=('[GFXDIAG] hardware-cursor=' in log and
+     ('[GFXBENCH] GPU SKIP:' in log or '[GFXBENCH] GPU pixel checks PASS' in log))
+  result['smoke_pass']=result['smoke_pass'] and result['gfxbench_timing_resolved'] and result['gfxbench_route_verified']
  (out/'result.json').write_text(json.dumps(result,indent=2)+'\n')
  print(json.dumps(result,indent=2))
  if a.fixture=='framebuffer' and a.vga=='cirrus':

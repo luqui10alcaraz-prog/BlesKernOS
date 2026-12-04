@@ -48,6 +48,70 @@ typedef struct linux_signals {
 _Static_assert(sizeof(linux_action)==20 && sizeof(linux_context)==88 &&
                sizeof(linux_ucontext)==116 && sizeof(linux_rt_frame)==268,
                "ABI de senales i386");
+
+/* These objects need supervisor memory, but are not stacks and never need
+ * guard pages around each instance. The frame pool is supervisor-only. */
+typedef union {
+    linux_signals task;
+    linux_actions shared;
+} linux_signal_slot_t;
+
+typedef struct linux_signal_slab {
+    struct linux_signal_slab *next;
+    uint32_t used;
+    linux_signal_slot_t slots[2];
+} linux_signal_slab_t;
+
+_Static_assert(sizeof(linux_signal_slab_t)<=PAGING_PAGE_SIZE,
+               "two Linux signal objects fit a supervisor frame");
+static linux_signal_slab_t *g_linux_signal_slabs;
+static kspinlock_t g_linux_signal_slab_lock=KSPINLOCK_INITIALIZER;
+
+static void *linux_signal_alloc(uint32_t requested,void **allocation,uint32_t *size) {
+    uint32_t irq=kspin_lock_irqsave(&g_linux_signal_slab_lock);
+    linux_signal_slab_t *slab=g_linux_signal_slabs;
+    while(slab && slab->used==3U)slab=slab->next;
+    if(!slab && mm_vm_frame_free_pages()>16U) {
+        uint32_t frame;
+        if(mm_vm_frame_alloc(1U,&frame)) {
+            slab=(linux_signal_slab_t *)(uintptr_t)frame;
+            slab->next=g_linux_signal_slabs;
+            g_linux_signal_slabs=slab;
+        }
+    }
+    if(!slab) {
+        kspin_unlock_irqrestore(&g_linux_signal_slab_lock,irq);
+        return mm_alloc_guarded_stack(requested,false,allocation,size);
+    }
+    unsigned index=slab->used&1U;
+    slab->used|=1U<<index;
+    kspin_unlock_irqrestore(&g_linux_signal_slab_lock,irq);
+    *allocation=NULL;
+    *size=0U;
+    kmemset(&slab->slots[index],0,sizeof(slab->slots[index]));
+    return &slab->slots[index];
+}
+
+static void linux_signal_free(void *ptr,void *allocation,uint32_t size) {
+    if(allocation) {
+        mm_free_guarded_stack(allocation,ptr,size);
+        return;
+    }
+    uint32_t frame=(uint32_t)(uintptr_t)ptr&~(PAGING_PAGE_SIZE-1U);
+    linux_signal_slab_t *slab=(linux_signal_slab_t *)(uintptr_t)frame;
+    unsigned index=ptr==&slab->slots[1] ? 1U : 0U;
+    uint32_t irq=kspin_lock_irqsave(&g_linux_signal_slab_lock);
+    slab->used&=~(1U<<index);
+    bool empty=!slab->used;
+    if(empty) {
+        linux_signal_slab_t **link=&g_linux_signal_slabs;
+        while(*link!=slab)link=&(*link)->next;
+        *link=slab->next;
+    }
+    kspin_unlock_irqrestore(&g_linux_signal_slab_lock,irq);
+    if(empty)mm_vm_frame_free(frame,1U);
+}
+
 #define LINUX_UNBLOCKABLE ((1ULL<<8)|(1ULL<<18))
 #define LINUX_SA_ONSTACK 0x08000000U
 #define LINUX_SA_RESTORER 0x04000000U
@@ -59,9 +123,9 @@ static bool linux_signal_init(task_t *task, task_t *parent) {
     linux_signals *s;
     void *allocation; uint32_t size;
     if (task->linux_signals) return true;
-    s=mm_alloc_guarded_stack(sizeof(*s),false,&allocation,&size);
+    s=linux_signal_alloc(sizeof(*s),&allocation,&size);
     if (!s) return false;
-    kmemset(s,0,sizeof(*s)); s->allocation=allocation; s->size=size;
+    s->allocation=allocation; s->size=size;
     s->user_stack_address=(uint32_t)task->user_stack;
     s->stack.flags=2;
     if (parent && parent->linux_signals) {
@@ -71,9 +135,9 @@ static bool linux_signal_init(task_t *task, task_t *parent) {
         kspin_unlock_irqrestore(&g_task_table_lock,flags);
         s->mask=parent->linux_signals->mask;
     } else {
-        linux_actions *a=mm_alloc_guarded_stack(sizeof(*a),false,&allocation,&size);
-        if (!a) { mm_free_guarded_stack(s->allocation,s,s->size); return false; }
-        kmemset(a,0,sizeof(*a));a->allocation=allocation;a->size=size;a->refs=1;
+        linux_actions *a=linux_signal_alloc(sizeof(*a),&allocation,&size);
+        if (!a) { linux_signal_free(s,s->allocation,s->size); return false; }
+        a->allocation=allocation;a->size=size;a->refs=1;
         s->shared=a;
         kstrncpy(a->cwd,task->cwd?task->cwd:"/",sizeof(a->cwd)-1);
     }
@@ -90,8 +154,8 @@ static void linux_signal_release(task_t *task) {
     task->linux_signals=NULL;a=s->shared;
     bool last=--a->refs==0;
     kspin_unlock_irqrestore(&g_task_table_lock,flags);
-    if (last) mm_free_guarded_stack(a->allocation,a,a->size);
-    mm_free_guarded_stack(s->allocation,s,s->size);
+    if (last) linux_signal_free(a,a->allocation,a->size);
+    linux_signal_free(s,s->allocation,s->size);
 }
 
 static bool linux_on_stack(linux_stack *s,uint32_t sp) {
@@ -369,6 +433,14 @@ registers_t *task_linux_signal_return(registers_t *r) {
     task_t *t=task_current_entry();
     if (!r || (r->cs&3)!=3 || !t || !t->linux_abi) return r;
     if (t->state==TASK_ZOMBIE) return task_schedule(r);
+    if (__atomic_load_n(&t->linux_exit_group_pending, __ATOMIC_ACQUIRE)) {
+        /* Unlike a cooperative exit request, exit_group must not resume a
+         * sibling in userspace. Robust and clear-child-tid cleanup can block. */
+        __asm__ volatile("sti" ::: "memory");
+        task_exit_from_interrupt(t->exit_code);
+        __asm__ volatile("cli" ::: "memory");
+        return task_schedule(r);
+    }
     linux_signals *s=t->linux_signals;
     if (!s) return r;
     if (s->futex_return_pending && s->futex_return_frame==r) {

@@ -4,9 +4,9 @@ from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[2]
 s=(root/'kernel/mm/pager.c').read_text()
-lookup=s[s.index('static bool region_contains'):s.index('static void *resident_alloc')]
+lookup=s[s.index('static bool region_contains'):s.index('static bool reclaim(uint32_t *frame);')]
 lookup=lookup.replace('return r && r->pid==pid', 'visits++; return r && r->pid==pid')
-guard=s[s.index('static bool file_guard'):s.index('static bool reclaim_clean')]
+guard=s[s.index('static bool file_guard'):s.index('static pager_page_t *file_cached_page')]
 structs=s[s.index('typedef struct {uint32_t frame'):s.index('static kmutex_t lock')]
 code=r'''
 #include <stdint.h>

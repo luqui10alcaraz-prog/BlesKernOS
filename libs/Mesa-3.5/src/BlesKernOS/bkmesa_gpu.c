@@ -45,6 +45,8 @@ typedef struct __attribute__((packed)) {
    bk_u32 color;
    float u, v;
 } bk_vertex;
+typedef struct {bk_vertex first;float u1,v1;} bk_vertex2;
+typedef char bk_vertex2_size[sizeof(bk_vertex2)==36U?1:-1];
 
 #define BK_SURFACE_INVALID 0U
 #define BK_FORMAT_ARGB8888 2U
@@ -75,6 +77,8 @@ typedef struct __attribute__((packed)) {
 #define BK_DRAW_PREMULTIPLIED (1U << 8)
 #define BK_CAP_ORDERED_SUBMIT (1U << 20)
 #define BK_CAP_BLEND_MULTIPLY (1U << 21)
+#define BK_CAP_DUAL_TEXTURE_MODULATE (1U << 25)
+#define BK_CAP_DUAL_TEXTURE_MIPMAPS (1U << 26)
 #define BK_DRAW_BLEND_MULTIPLY (1U << 30)
 #define BK_DRAW_MIPMAP_NEAREST (1U << 29)
 #define BK_SURFACE_MIP_LEVELS(n) (((n) - 1U) << 8U)
@@ -123,11 +127,14 @@ extern bk_bool gfx3d_draw_triangles(bk_surface target, bk_surface texture,
                                     const bk_vertex *vertices,
                                     bk_u32 vertex_count, bk_u32 flags,
                                     bk_u32 *fence_out);
+extern bk_bool gfx3d_draw_triangles_dual(bk_surface target,bk_surface t0,bk_surface t1,
+   const bk_vertex2 *vertices,bk_u32 count,bk_u32 flags,bk_u32 flags2,bk_u32 *fence);
 extern bk_bool gfx3d_end(bk_surface target, bk_u32 *fence_out);
 extern bk_bool gfx3d_wait_fence(bk_u32 fence);
 
 #define BKMESA_BATCH_VERTICES 3072U
 #define BKMESA_TEXTURE_CACHE 64U
+#define BKMESA_DUAL_VERTICES 2304U
 
 typedef struct {
    struct gl_texture_object *owner;
@@ -163,10 +170,11 @@ typedef struct bkmesa_gpu_context {
    bk_u16 *depth_staging;
    GLuint depth_staging_count;
    bk_surface target;
-   bk_vertex batch[BKMESA_BATCH_VERTICES];
+   union {bk_vertex single[BKMESA_BATCH_VERTICES];bk_vertex2 dual[BKMESA_DUAL_VERTICES];} batch;
    GLuint batch_count;
    bk_u32 batch_flags;
-   bk_surface batch_texture;
+   bk_surface batch_texture,batch_texture2;
+   bk_u32 batch_flags2;
    bkmesa_texture_slot textures[BKMESA_TEXTURE_CACHE];
    GLuint texture_clock, texture_hint;
    bkmesa_gpu_stats stats;
@@ -321,15 +329,21 @@ static GLboolean create_target(bkmesa_gpu_context *gpu)
    return GL_TRUE;
 }
 
+static bk_bool dispatch_batch(bkmesa_gpu_context *gpu,bk_u32 *fence)
+{
+   if(gpu->batch_texture2)
+      return gfx3d_draw_triangles_dual(gpu->target,gpu->batch_texture,gpu->batch_texture2,
+         gpu->batch.dual,gpu->batch_count,gpu->batch_flags,gpu->batch_flags2,fence);
+   return gfx3d_draw_triangles(gpu->target,gpu->batch_texture,gpu->batch.single,
+      gpu->batch_count,gpu->batch_flags,fence);
+}
 static GLboolean end_draw(bkmesa_gpu_context *gpu)
 {
    bk_u32 fence = 0;
    GLboolean ok = GL_TRUE;
    if (!gpu || !gpu->draw_open) return GL_TRUE;
    if (gpu->batch_count) {
-      if (!gfx3d_draw_triangles(gpu->target, gpu->batch_texture,
-                                gpu->batch, gpu->batch_count,
-                                gpu->batch_flags, &fence))
+      if (!dispatch_batch(gpu,&fence))
          ok = GL_FALSE;
       else {
          gpu->stats.draw_calls++;
@@ -543,17 +557,13 @@ static GLboolean blend_supported(const GLcontext *ctx, bk_u32 caps)
        ctx->Color.BlendDstA==GL_ONE);
 }
 
-static GLboolean texture_supported(const GLcontext *ctx)
+static GLboolean texture_unit_supported(const GLcontext *ctx,GLuint index)
 {
    const struct gl_texture_unit *unit;
    const struct gl_texture_object *obj;
    const struct gl_texture_image *img;
-   GLuint i;
-   if (!ctx->Texture._ReallyEnabled) return GL_TRUE;
-   if (ctx->Texture.Unit[0]._ReallyEnabled != TEXTURE0_2D) return GL_FALSE;
-   for (i = 1; i < ctx->Const.MaxTextureUnits; ++i)
-      if (ctx->Texture.Unit[i]._ReallyEnabled) return GL_FALSE;
-   unit = &ctx->Texture.Unit[0];
+   unit = &ctx->Texture.Unit[index];
+   if (unit->_ReallyEnabled != TEXTURE0_2D) return GL_FALSE;
    if (unit->EnvMode != GL_MODULATE && unit->EnvMode != GL_REPLACE &&
        unit->EnvMode != GL_DECAL)
       return GL_FALSE;
@@ -587,6 +597,59 @@ static GLboolean texture_supported(const GLcontext *ctx)
    return GL_TRUE;
 }
 
+static GLboolean texture_supported(const GLcontext *ctx)
+{
+   if (!ctx->Texture._ReallyEnabled) return GL_TRUE;
+   if (!texture_unit_supported(ctx,0)) return GL_FALSE;
+   for(GLuint i=1;i<ctx->Const.MaxTextureUnits;i++)
+      if(ctx->Texture.Unit[i]._ReallyEnabled)return GL_FALSE;
+   return GL_TRUE;
+}
+/* Exact RGB/RGBA MODULATE, optional nearest mip selection, no projective texture
+ * coordinates or unsupported framebuffer state. Restrict REPLACE to RGBA. */
+/* The hardware shares min/mag texel filtering; require matching modes.
+ * Validate all levels before allocating the base-sized conversion buffer. */
+static GLboolean dual_filter_supported(const struct gl_texture_object *o,bk_u32 caps)
+{
+   if(o->MinFilter==GL_NEAREST || o->MinFilter==GL_LINEAR)
+      return o->MinFilter==o->MagFilter;
+   if(!(caps&BK_CAP_DUAL_TEXTURE_MIPMAPS) || !(caps&BK_CAP_TEXTURE_MIPMAPS) ||
+      !((o->MinFilter==GL_NEAREST_MIPMAP_NEAREST && o->MagFilter==GL_NEAREST) ||
+        (o->MinFilter==GL_LINEAR_MIPMAP_NEAREST && o->MagFilter==GL_LINEAR)))return GL_FALSE;
+   const struct gl_texture_image *base=o->Image[o->BaseLevel];
+   GLuint w=base->Width2,h=base->Height2;
+   GLint last=o->_MaxLevel;
+   if(last<o->BaseLevel || last>=MAX_TEXTURE_LEVELS || last-o->BaseLevel>=12)return GL_FALSE;
+   for(GLint l=o->BaseLevel;l<=last;l++){
+      const struct gl_texture_image *im=o->Image[l];
+      if(!im || !im->Data || !im->FetchTexel || im->Border || im->Depth2!=1 ||
+         im->Format!=base->Format || im->Width2!=w || im->Height2!=h)return GL_FALSE;
+      if(l<last && w==1U && h==1U)return GL_FALSE;
+      if(w>1U)w/=2U;
+      if(h>1U)h/=2U;
+   }
+   return GL_TRUE;
+}
+static GLboolean dual_supported(const GLcontext *ctx,bk_u32 caps)
+{
+   if(!(caps&BK_CAP_DUAL_TEXTURE_MODULATE) || ctx->Const.MaxTextureUnits<2 ||
+      !texture_unit_supported(ctx,0) || !texture_unit_supported(ctx,1) ||
+      ctx->Color.BlendEnabled || ctx->Color.AlphaEnabled || ctx->Fog.Enabled ||
+      (ctx->_TriangleCaps&DD_TRI_UNFILLED))return GL_FALSE;
+   for(GLuint i=2;i<ctx->Const.MaxTextureUnits;i++)
+      if(ctx->Texture.Unit[i]._ReallyEnabled)return GL_FALSE;
+   for(GLuint i=0;i<2;i++){
+      const struct gl_texture_unit *u=&ctx->Texture.Unit[i];
+      const struct gl_texture_object *o=u->_Current;
+      const struct gl_texture_image *im=o->Image[o->BaseLevel];
+      if((im->Format!=GL_RGB && im->Format!=GL_RGBA) ||
+         (u->EnvMode!=GL_MODULATE && !(i==0 && u->EnvMode==GL_REPLACE && im->Format==GL_RGBA)) ||
+         !dual_filter_supported(o,caps) ||
+         im->Width2>2048 || im->Height2>2048 ||
+         (im->Width2&(im->Width2-1)) || (im->Height2&(im->Height2-1)))return GL_FALSE;
+   }
+   return GL_TRUE;
+}
 static GLboolean state_supported(bkmesa_gpu_context *gpu, GLcontext *ctx)
 {
    bk_u32 caps;
@@ -606,7 +669,7 @@ static GLboolean state_supported(bkmesa_gpu_context *gpu, GLcontext *ctx)
        ctx->Color.ColorMask[1] != 0xff ||
        ctx->Color.ColorMask[2] != 0xff ||
        ctx->Color.ColorMask[3] != 0xff || !blend_supported(ctx, gpu->capabilities) ||
-       !texture_supported(ctx))
+       (!texture_supported(ctx) && !dual_supported(ctx,gpu->capabilities)))
       return GL_FALSE;
    caps = gpu->capabilities;
    if (ctx->Texture._ReallyEnabled && ctx->Texture.Unit[0].EnvMode == GL_DECAL &&
@@ -764,14 +827,15 @@ static bkmesa_texture_slot *find_texture(bkmesa_gpu_context *gpu,
    return NULL;
 }
 
-static bkmesa_texture_slot *choose_texture_slot(bkmesa_gpu_context *gpu)
+static bkmesa_texture_slot *choose_texture_slot(bkmesa_gpu_context *gpu,bk_surface pinned)
 {
-   bkmesa_texture_slot *oldest = &gpu->textures[0];
+   bkmesa_texture_slot *oldest = NULL;
    GLuint i;
    for (i = 0; i < BKMESA_TEXTURE_CACHE; ++i) {
       bkmesa_texture_slot *slot = &gpu->textures[i];
+      if(pinned && slot->surface==pinned)continue;
       if (!slot->surface || !slot->owner) return slot;
-      if (slot->last_use < oldest->last_use) oldest = slot;
+      if (!oldest || slot->last_use < oldest->last_use) oldest = slot;
    }
    return oldest;
 }
@@ -780,9 +844,7 @@ static GLboolean flush_batch(bkmesa_gpu_context *gpu)
 {
    bk_u32 fence = 0;
    if (!gpu || !gpu->batch_count) return GL_TRUE;
-   if (!gfx3d_draw_triangles(gpu->target, gpu->batch_texture,
-                             gpu->batch, gpu->batch_count,
-                             gpu->batch_flags, &fence)) {
+   if (!dispatch_batch(gpu,&fence)) {
       gpu->batch_count = 0;
       mark_fallback(gpu, BKMESA_FALLBACK_DRAW_FAILED);
       return GL_FALSE;
@@ -802,7 +864,7 @@ static GLboolean flush_batch(bkmesa_gpu_context *gpu)
 }
 
 static bk_surface sync_texture(bkmesa_gpu_context *gpu, GLcontext *ctx,
-                               struct gl_texture_image *selected)
+                               struct gl_texture_image *selected,GLuint unit,bk_surface pinned)
 {
    struct gl_texture_object *obj;
    struct gl_texture_image *img;
@@ -812,7 +874,7 @@ static bk_surface sync_texture(bkmesa_gpu_context *gpu, GLcontext *ctx,
    bk_u32 *pixels;
    GLuint x, y, levels;
    if (!ctx->Texture._ReallyEnabled) return BK_SURFACE_INVALID;
-   obj = ctx->Texture.Unit[0]._Current;
+   obj = ctx->Texture.Unit[unit]._Current;
    if (!obj) return BK_SURFACE_INVALID;
    img = selected ? selected : obj->Image[obj->BaseLevel];
    if (!img) return BK_SURFACE_INVALID;
@@ -823,7 +885,8 @@ static bk_surface sync_texture(bkmesa_gpu_context *gpu, GLcontext *ctx,
       return slot->surface;
    }
    if (!flush_batch(gpu)) return BK_SURFACE_INVALID;
-   slot = choose_texture_slot(gpu);
+   slot = choose_texture_slot(gpu,pinned);
+   if(!slot)return BK_SURFACE_INVALID;
    destroy_texture_slot(slot);
    pixels = (bk_u32 *)MALLOC(img->Width2 * img->Height2 * sizeof(bk_u32));
    if (!pixels) return BK_SURFACE_INVALID;
@@ -841,7 +904,7 @@ static bk_surface sync_texture(bkmesa_gpu_context *gpu, GLcontext *ctx,
       bkmesa_texture_slot *victim = NULL;
       for (GLuint i = 0U; i < BKMESA_TEXTURE_CACHE; i++) {
          bkmesa_texture_slot *entry = &gpu->textures[i];
-         if (entry != slot && entry->surface &&
+         if (entry != slot && entry->surface && entry->surface!=pinned &&
              (!victim || entry->last_use < victim->last_use)) victim = entry;
       }
       if (victim) destroy_texture_slot(victim);
@@ -1087,17 +1150,30 @@ static GLboolean append_vertices(bkmesa_gpu_context *gpu,
    if (!gpu || !gpu->draw_open || count > BKMESA_BATCH_VERTICES)
       return GL_FALSE;
    if (gpu->batch_count &&
-       (gpu->batch_flags != flags || gpu->batch_texture != texture) &&
+       (gpu->batch_flags != flags || gpu->batch_texture != texture || gpu->batch_texture2) &&
        !flush_batch(gpu)) return GL_FALSE;
    if (gpu->batch_count + count > BKMESA_BATCH_VERTICES &&
        !flush_batch(gpu)) return GL_FALSE;
    gpu->batch_flags = flags;
    gpu->batch_texture = texture;
+   gpu->batch_texture2=0;
    for (i = 0; i < count; ++i)
-      gpu->batch[gpu->batch_count++] = verts[i];
+      gpu->batch.single[gpu->batch_count++] = verts[i];
    return GL_TRUE;
 }
 
+static GLboolean append_dual(bkmesa_gpu_context *gpu,bk_surface t0,bk_surface t1,
+                              bk_u32 flags,bk_u32 flags2,const bk_vertex2 *v,GLuint count)
+{
+   if(!gpu || !gpu->draw_open || !t0 || !t1 || !v || !count || count%3U || count>BKMESA_DUAL_VERTICES)return GL_FALSE;
+   if(gpu->batch_count && (gpu->batch_texture!=t0 || gpu->batch_texture2!=t1 ||
+      gpu->batch_flags!=flags || gpu->batch_flags2!=flags2 ||
+      gpu->batch_count+count>BKMESA_DUAL_VERTICES) && !flush_batch(gpu))return GL_FALSE;
+   gpu->batch_texture=t0;gpu->batch_texture2=t1;
+   gpu->batch_flags=flags;gpu->batch_flags2=flags2;
+   for(GLuint i=0;i<count;i++)gpu->batch.dual[gpu->batch_count++]=v[i];
+   return GL_TRUE;
+}
 static GLboolean append_screen_line(bkmesa_gpu_context *gpu,
                                     GLcontext *ctx,
                                     bk_vertex a, bk_vertex b,
@@ -1141,6 +1217,54 @@ static GLboolean append_screen_point(bkmesa_gpu_context *gpu,
    return append_vertices(gpu, BK_SURFACE_INVALID, flags, v, 6U);
 }
 
+/* Mesa has already clipped to the viewport. If additional scissor clipping
+ * is needed, defer to swrast rather than incorrectly interpolating UV1. */
+static GLboolean dual_vertices(bkmesa_gpu_context *gpu,GLcontext *ctx,
+                               const SWvertex *a,const SWvertex *b,const SWvertex *c,bk_vertex2 out[3])
+{
+   const SWvertex *src[3]={a,b,c};
+   bk_vertex first[3];
+   GLfloat xmin,ymin,xmax,ymax;
+   scissor_bounds(gpu,ctx,&xmin,&ymin,&xmax,&ymax);
+   for(GLuint i=0;i<3;i++){
+      for(GLuint j=0;j<2;j++)
+         if(!(src[i]->texcoord[j][3]>=0.99999F && src[i]->texcoord[j][3]<=1.00001F))
+            return GL_FALSE;
+      convert_vertex(gpu,ctx,&first[i],src[i],color_to_argb(c->color),ctx->Light.ShadeModel==GL_FLAT);
+      if(!(first[i].x>=xmin && first[i].x<=xmax && first[i].y>=ymin && first[i].y<=ymax &&
+         first[i].x>=-2048.0F && first[i].x<=2047.0F && first[i].y>=-2048.0F && first[i].y<=2047.0F &&
+         first[i].z>=0.0F && first[i].z<=1.0F && first[i].rhw>0.0F && first[i].rhw<=3.4e38F &&
+         first[i].u>=-32768.0F && first[i].u<=32768.0F && first[i].v>=-32768.0F && first[i].v<=32768.0F &&
+         src[i]->texcoord[1][0]>=-32768.0F && src[i]->texcoord[1][0]<=32768.0F &&
+         src[i]->texcoord[1][1]>=-32768.0F && src[i]->texcoord[1][1]<=32768.0F))
+         return GL_FALSE;
+   }
+   apply_polygon_offset(ctx,first);
+   for(GLuint i=0;i<3;i++){
+      out[i].first=first[i];out[i].u1=src[i]->texcoord[1][0];out[i].v1=src[i]->texcoord[1][1];
+   }
+   return GL_TRUE;
+}
+static bk_u32 dual_sampler(const bkmesa_gpu_context *gpu,const struct gl_texture_object *o)
+{
+   return (o->MagFilter==GL_LINEAR?BK_DRAW_LINEAR:0U)|
+      (texture_levels(gpu,o,o->Image[o->BaseLevel])>1U?BK_DRAW_MIPMAP_NEAREST:0U)|
+      (o->WrapS==GL_REPEAT?BK_DRAW_REPEAT_U:0U)|(o->WrapT==GL_REPEAT?BK_DRAW_REPEAT_V:0U);
+}
+static GLboolean submit_dual(bkmesa_gpu_context *gpu,GLcontext *ctx,
+                             const SWvertex *a,const SWvertex *b,const SWvertex *c)
+{
+   bk_vertex2 v[3];
+   if(!dual_supported(ctx,gpu->capabilities) || !dual_vertices(gpu,ctx,a,b,c,v))return GL_FALSE;
+   bk_surface t0=sync_texture(gpu,ctx,NULL,0,0);
+   if(!t0)return GL_FALSE;
+   bk_surface t1=sync_texture(gpu,ctx,NULL,1,t0);
+   if(!t1)return GL_FALSE;
+   const bk_u32 sampler=BK_DRAW_LINEAR|BK_DRAW_REPEAT_U|BK_DRAW_REPEAT_V|BK_DRAW_MIPMAP_NEAREST;
+   bk_u32 flags=(draw_flags(ctx)&~(BK_DRAW_TEXTURED|sampler))|dual_sampler(gpu,ctx->Texture.Unit[0]._Current);
+   if(!append_dual(gpu,t0,t1,flags,dual_sampler(gpu,ctx->Texture.Unit[1]._Current),v,3))return GL_FALSE;
+   gpu->stats.triangles++;return GL_TRUE;
+}
 static GLboolean submit_triangle(GLcontext *ctx, const SWvertex *a,
                                  const SWvertex *b, const SWvertex *c)
 {
@@ -1153,6 +1277,8 @@ static GLboolean submit_triangle(GLcontext *ctx, const SWvertex *a,
    GLenum mode = GL_FILL;
    struct gl_texture_image *image = NULL;
    if (!gpu || !gpu->render_gpu || !gpu->draw_open) return GL_FALSE;
+   if(ctx->Const.MaxTextureUnits>1 && ctx->Texture.Unit[1]._ReallyEnabled)
+      return submit_dual(gpu,ctx,a,b,c);
    flags = draw_flags(ctx);
    if (ctx->Texture._ReallyEnabled) {
       if (a->texcoord[0][3] < 0.99999F || a->texcoord[0][3] > 1.00001F ||
@@ -1164,7 +1290,7 @@ static GLboolean submit_triangle(GLcontext *ctx, const SWvertex *a,
       image = select_texture_image(gpu, ctx, a, b, c);
       if (texture_levels(gpu, ctx->Texture.Unit[0]._Current, image) > 1U)
          flags |= BK_DRAW_MIPMAP_NEAREST;
-      texture = sync_texture(gpu, ctx, image);
+      texture = sync_texture(gpu, ctx, image,0,0);
       if (!texture) { mark_fallback(gpu, BKMESA_FALLBACK_TEXTURE_UPLOAD); return GL_FALSE; }
    }
    if (ctx->Light.ShadeModel == GL_FLAT) { flat = color_to_argb(c->color); force = GL_TRUE; }
@@ -1449,7 +1575,7 @@ GLboolean bkmesa_gpu_try_clear(GLcontext *ctx, GLbitfield mask,
    if (!ctx->Visual.stencilBits) mask &= ~DD_STENCIL_BIT;
    if (!ctx->Visual.accumRedBits) mask &= ~DD_ACCUM_BIT;
    if (!ctx->Visual.depthBits) mask &= ~DD_DEPTH_BIT;
-   if (!gpu || !gpu->supported || !policy_allows_gpu(gpu) || !all ||
+   if (!gpu || !all ||
        width != gpu->width || height != gpu->height || ctx->Scissor.Enabled ||
        (mask & ~(DD_FRONT_LEFT_BIT | DD_DEPTH_BIT)) ||
        ctx->Color.ColorMask[0] != 0xff || ctx->Color.ColorMask[1] != 0xff ||
@@ -1457,6 +1583,21 @@ GLboolean bkmesa_gpu_try_clear(GLcontext *ctx, GLbitfield mask,
       return GL_FALSE;
    if ((mask & DD_DEPTH_BIT) && !ctx->Depth.Mask) mask &= ~DD_DEPTH_BIT;
    if (!mask) return GL_TRUE;
+   if (!policy_allows_gpu(gpu) && !gpu->draw_open) {
+      /* A complete CPU clear replaces these buffers. In particular, a saver
+       * recovering from a failed GPU submission must not keep downloading
+       * the failed frame (or stale Z) before every software primitive. */
+      if (mask & DD_FRONT_LEFT_BIT) {
+         gpu->gpu_dirty = GL_FALSE;
+         gpu->cpu_dirty = GL_TRUE;
+      }
+      if (mask & DD_DEPTH_BIT) {
+         gpu->gpu_depth_dirty = GL_FALSE;
+         gpu->cpu_depth_dirty = GL_TRUE;
+      }
+      return GL_FALSE;
+   }
+   if (!gpu->supported || !policy_allows_gpu(gpu)) return GL_FALSE;
    if (!end_draw(gpu)) return GL_FALSE;
    if (!(mask & DD_FRONT_LEFT_BIT) && !upload_color(gpu)) return GL_FALSE;
    if (mask & DD_FRONT_LEFT_BIT) flags |= BK_DRAW_CLEAR_COLOR;

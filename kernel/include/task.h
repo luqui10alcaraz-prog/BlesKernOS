@@ -121,6 +121,7 @@ typedef struct {
     bool thread;
     bool thread_joinable;
     bool exit_requested;
+    bool linux_exit_group_pending;
     bool resources_released;
     int32_t exit_code;
     uint32_t memory_bytes;
@@ -265,6 +266,7 @@ bool task_user_api_guard_info(const char **name_out, uint32_t *target_out,
 void task_user_api_guard_clear(void);
 bool task_request_exit(uint32_t pid);
 bool task_request_exit_process(uint32_t process_id, int32_t exit_code);
+void task_linux_exit_group(int32_t status);
 /* Two-phase event wait. prepare() may run before the producer changes its
  * state; commit() then sleeps atomically with respect to task_event_signal().
  * A one-tick timeout is normally used as a safety net, not as the wake path. */

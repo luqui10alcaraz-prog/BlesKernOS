@@ -13,6 +13,7 @@
 #endif
 #include "../kernel/include/task.h"
 #include "../kernel/include/compat_mode.h"
+#include "../kernel/include/perfmon.h"
 
 #define VGA_INPUT_STATUS_1 0x3DA
 #define VGA_VERTICAL_RETRACE 0x08
@@ -137,32 +138,86 @@ bool gui_gfx_16_color_mode(void) {
  * damage in the existing desktop buffer, with no extra framebuffer. */
 void gui_gfx_set_output_depth(uint8_t depth) { g_output_depth = depth; gui_gfx_invalidate_front(); }
 uint8_t gui_gfx_output_depth(void) { return g_output_depth; }
-static void gui_gfx_quantize_output(const gui_surface_t *surface, gui_rect_t clip) {
-    if (!g_output_depth || g_output_depth >= 24U) return;
+static inline uint32_t gui_gfx_quantize_palette(uint32_t c, uint8_t depth) {
+    if (depth == 8U) return content_rgb332_to_888(content_rgb888_to_332(c));
     static const uint32_t ega[16] = {0x000000,0x0000AA,0x00AA00,0x00AAAA,
         0xAA0000,0xAA00AA,0xAA5500,0xAAAAAA,0x555555,0x5555FF,0x55FF55,
         0x55FFFF,0xFF5555,0xFF55FF,0xFFFF55,0xFFFFFF};
+    uint32_t r = (c >> 16) & 255U, g = (c >> 8) & 255U, b = c & 255U;
+    uint32_t best = 0U, distance = 0xFFFFFFFFU;
+    for (uint32_t i = 0; i < 16U; ++i) {
+        int dr = (int)r - (int)((ega[i] >> 16) & 255U);
+        int dg = (int)g - (int)((ega[i] >> 8) & 255U);
+        int db = (int)b - (int)(ega[i] & 255U);
+        uint32_t d = dr*dr + dg*dg + db*db;
+        if (d < distance) { distance = d; best = i; }
+    }
+    return ega[best];
+}
+static void gui_gfx_quantize_output(const gui_surface_t *surface, gui_rect_t clip) {
+    const uint8_t depth = g_output_depth;
+    if (!depth || depth >= 24U) return;
+    if (depth == 16U) {
+        /* Expand the retained RGB565 bits with integer masks. Hoist the
+         * depth choice out of the pixel loop and preserve exact old colors. */
+        for (int y = clip.y; y < clip.y + clip.h; ++y) {
+            uint32_t *row = surface->pixels + (uint32_t)y * surface->pitch;
+            for (int x = clip.x; x < clip.x + clip.w; ++x) {
+                uint32_t c = row[x];
+                row[x] = (c & 0x00F8FCF8U) | ((c >> 5) & 0x00070007U) |
+                         ((c >> 6) & 0x00000300U);
+            }
+        }
+        return;
+    }
+    /* A window background or text reuses a handful of colors. Cache exact
+     * RGB inputs rather than repeating palette searches/divisions per pixel.
+     * This is local to the call, so palette/depth changes cannot retain stale
+     * entries. Collisions fall back to the original exact conversion. */
+    uint32_t keys[32], values[32];
+    uint32_t last = 0xFFFFFFFFU, last_value = 0U;
+    uint32_t hits = 0U, misses = 0U;
+    for (uint32_t i = 0; i < 32U; ++i) keys[i] = 0xFFFFFFFFU;
     for (int y = clip.y; y < clip.y + clip.h; ++y) {
         uint32_t *row = surface->pixels + (uint32_t)y * surface->pitch;
         for (int x = clip.x; x < clip.x + clip.w; ++x) {
-            uint32_t c = row[x], r = (c >> 16) & 255U, g = (c >> 8) & 255U, b = c & 255U;
-            if (g_output_depth == 8U) c = content_rgb332_to_888(content_rgb888_to_332(c));
-            else if (g_output_depth == 16U) {
-                r >>= 3; g >>= 2; b >>= 3;
-                c = (((r << 3) | (r >> 2)) << 16) |
-                    (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
-            } else {
-                uint32_t best = 0, distance = 0xFFFFFFFFU;
-                for (uint32_t i = 0; i < 16U; ++i) {
-                    int dr = (int)r - (int)((ega[i] >> 16) & 255U);
-                    int dg = (int)g - (int)((ega[i] >> 8) & 255U);
-                    int db = (int)b - (int)(ega[i] & 255U);
-                    uint32_t d = dr*dr + dg*dg + db*db;
-                    if (d < distance) { distance = d; best = i; }
-                }
-                c = ega[best];
+            uint32_t input = row[x] & 0x00FFFFFFU;
+            if (input == last) { row[x] = last_value; hits++; continue; }
+            uint32_t slot = (input ^ (input >> 8) ^ (input >> 16)) & 31U;
+            if (keys[slot] == input) {
+                last = input; last_value = values[slot];
+                hits++;
+                row[x] = last_value;
+                continue;
             }
+            uint32_t c = gui_gfx_quantize_palette(input, depth);
+            keys[slot] = input; values[slot] = c;
+            last = input; last_value = c;
             row[x] = c;
+            misses++;
+            if (misses >= 64U && hits < misses / 2U) {
+                /* A photo/gradient with few repeated colors should not pay
+                 * hash-table overhead on every pixel. Finish with the old
+                 * exact converter, outside the cache loop. */
+                if (depth == 8U) {
+                    for (int rest = x + 1; rest < clip.x + clip.w; ++rest)
+                        row[rest] = gui_gfx_quantize_palette(row[rest], 8U);
+                    for (int rest_y = y + 1; rest_y < clip.y + clip.h; ++rest_y) {
+                        row = surface->pixels + (uint32_t)rest_y * surface->pitch;
+                        for (int rest_x = clip.x; rest_x < clip.x + clip.w; ++rest_x)
+                            row[rest_x] = gui_gfx_quantize_palette(row[rest_x], 8U);
+                    }
+                } else {
+                    for (int rest = x + 1; rest < clip.x + clip.w; ++rest)
+                        row[rest] = gui_gfx_quantize_palette(row[rest], 4U);
+                    for (int rest_y = y + 1; rest_y < clip.y + clip.h; ++rest_y) {
+                        row = surface->pixels + (uint32_t)rest_y * surface->pitch;
+                        for (int rest_x = clip.x; rest_x < clip.x + clip.w; ++rest_x)
+                            row[rest_x] = gui_gfx_quantize_palette(row[rest_x], 4U);
+                    }
+                }
+                return;
+            }
         }
     }
 }
@@ -441,24 +496,35 @@ void gui_gfx_present(const gui_surface_t *surface) {
                                                surface->height});
 }
 
+/* One scanout transaction may contain several disjoint damaged regions.
+ * Waiting for a new retrace per region serializes them across refreshes. */
+static void gui_gfx_present_sync(bool *done) {
+    if (*done) return;
+    uint64_t started = perfmon_scope_begin();
+    gui_gfx_wait_vertical_retrace();
+    perfmon_scope_end(PERF_SCOPE_GFX_RETRACE, started);
+    *done = true;
+}
+static void gui_gfx_present_rect_internal(const gui_surface_t *surface,
+                                         gui_rect_t rect, bool *retrace_done,
+                                         bool quantized);
+
 void gui_gfx_present_rects(const gui_surface_t *surface,
                            const gui_rect_t *rects, uint8_t count) {
     const gfx_info_t *info = gfx_get_info();
-    gui_rect_t clipped[4];
+    gui_rect_t clipped[GUI_PRESENT_RECTS_MAX];
     gui_rect_t screen;
     uint8_t clipped_count = 0;
+    bool retrace_done = false;
 
     if (!surface || !surface->pixels || !rects || !count || !info) return;
     screen = (gui_rect_t){0, 0, surface->width, surface->height};
-    if (count > 4U) count = 4U;
+    if (count > GUI_PRESENT_RECTS_MAX) count = GUI_PRESENT_RECTS_MAX;
     for (uint8_t i = 0; i < count; i++) {
         if (gui_rect_intersect(screen, rects[i], &clipped[clipped_count]))
             clipped_count++;
     }
     if (!clipped_count) return;
-    for (uint8_t i = 0; i < clipped_count; ++i)
-        gui_gfx_quantize_output(surface, clipped[i]);
-
     /* Keep the small damage list useful all the way to the driver. Cursor,
      * chrome and content rectangles often overlap; sending the overlap twice
      * means copying the same VRAM rows twice and issuing redundant UPDATEs. */
@@ -492,8 +558,13 @@ void gui_gfx_present_rects(const gui_surface_t *surface,
         }
     }
 
+    /* Merge can add pixels between the original rectangles. Quantize the
+     * final coverage once, including that small amount of extra area. */
+    for (uint8_t i = 0; i < clipped_count; ++i)
+        gui_gfx_quantize_output(surface, clipped[i]);
+
     if (gfx_driver_capabilities() & GFX_CAP_PRESENT_BUFFER) {
-        gfx_rect_t dirty[4];
+        gfx_rect_t dirty[GUI_PRESENT_RECTS_MAX];
         uint32_t fence = 0;
         for (uint8_t i = 0; i < clipped_count; i++)
             dirty[i] = (gfx_rect_t){clipped[i].x, clipped[i].y,
@@ -512,7 +583,7 @@ void gui_gfx_present_rects(const gui_surface_t *surface,
         if (draw_buffer) {
             for (uint8_t i = 0; i < clipped_count; i++)
                 gui_gfx_copy_rect32(draw_buffer, info, surface, clipped[i]);
-            gui_gfx_wait_vertical_retrace();
+            gui_gfx_present_sync(&retrace_done);
             if (gfx_page_flip_commit()) {
                 draw_buffer = gfx_page_flip_draw_buffer();
                 for (uint8_t i = 0; i < clipped_count; i++) {
@@ -536,17 +607,24 @@ void gui_gfx_present_rects(const gui_surface_t *surface,
 
     /* Los modos sin page flipping conservan sus conversiones existentes. */
     for (uint8_t i = 0; i < clipped_count; i++)
-        gui_gfx_present_rect(surface, clipped[i]);
+        gui_gfx_present_rect_internal(surface, clipped[i], &retrace_done, true);
 }
 
 void gui_gfx_present_rect(const gui_surface_t *surface, gui_rect_t rect) {
+    bool retrace_done = false;
+    gui_gfx_present_rect_internal(surface, rect, &retrace_done, false);
+}
+
+static void gui_gfx_present_rect_internal(const gui_surface_t *surface,
+                                         gui_rect_t rect, bool *retrace_done,
+                                         bool quantized) {
     const gfx_info_t *info = gfx_get_info();
     gui_rect_t screen;
     gui_rect_t clip;
     if (!surface || !surface->pixels || !info) return;
     screen = (gui_rect_t){0, 0, surface->width, surface->height};
     if (!gui_rect_intersect(screen, rect, &clip)) return;
-    gui_gfx_quantize_output(surface, clip);
+    if (!quantized) gui_gfx_quantize_output(surface, clip);
 
     /*
      * No invalidar g_front_shadow en cada frame.
@@ -585,7 +663,7 @@ void gui_gfx_present_rect(const gui_surface_t *surface, gui_rect_t rect) {
     if (gui_gfx_is_lfb_mode(info) && !g_front_shadow && info->bpp != 8) {
         /* Dirty rectangles already bound the copy. Low-RAM desktops do not
          * need a second full-screen buffer just to compare individual pixels. */
-        gui_gfx_wait_vertical_retrace();
+        gui_gfx_present_sync(retrace_done);
         if (info->bpp == 32) {
             gui_gfx_copy_rect32(info->framebuffer, info, surface, clip);
         } else {
@@ -611,7 +689,7 @@ void gui_gfx_present_rect(const gui_surface_t *surface, gui_rect_t rect) {
     }
 
     if (gui_gfx_is_lfb_mode(info) && info->bpp == 16) {
-        gui_gfx_wait_vertical_retrace();
+        gui_gfx_present_sync(retrace_done);
         for (uint16_t y = (uint16_t)clip.y; y < clip.y + clip.h; y++) {
             volatile uint16_t *dst = (volatile uint16_t *)
                 (info->framebuffer + (uint32_t)y * info->pitch);
@@ -635,7 +713,7 @@ void gui_gfx_present_rect(const gui_surface_t *surface, gui_rect_t rect) {
          * firmware 8bpp, esperar por polling VGA en cada dirty rect mantiene
          * un Pentium III al 100% aun cuando no cambia casi nada. */
         if (info->mode != GFX_MODE_ATI_RAGE128)
-            gui_gfx_wait_vertical_retrace();
+            gui_gfx_present_sync(retrace_done);
         for (uint16_t y = (uint16_t)clip.y; y < clip.y + clip.h; y++) {
             volatile uint8_t *dst = (volatile uint8_t *)
                 (info->framebuffer + (uint32_t)y * info->pitch);
@@ -666,7 +744,7 @@ void gui_gfx_present_rect(const gui_surface_t *surface, gui_rect_t rect) {
                  * ésta. El cambio de Y offset hace visible el cuadro completo
                  * de forma atómica, eliminando la diferencia arriba/abajo. */
                 gui_gfx_copy_rect32(draw_buffer, info, surface, clip);
-                gui_gfx_wait_vertical_retrace();
+                gui_gfx_present_sync(retrace_done);
                 if (!gfx_page_flip_commit()) {
                     g_page_flip = false;
                 } else {
@@ -703,12 +781,12 @@ void gui_gfx_present_rect(const gui_surface_t *surface, gui_rect_t rect) {
                 kmemcpy(&g_front_shadow[index], src,
                         (size_t)clip.w * sizeof(uint32_t));
             }
-            gui_gfx_wait_vertical_retrace();
+            gui_gfx_present_sync(retrace_done);
             gui_gfx_copy_rect32(info->framebuffer, info, surface, clip);
             return;
         }
 
-        gui_gfx_wait_vertical_retrace();
+        gui_gfx_present_sync(retrace_done);
         for (uint16_t y = (uint16_t)clip.y; y < clip.y + clip.h; y++) {
             volatile uint32_t *dst = (volatile uint32_t *)
                 (info->framebuffer + (uint32_t)y * info->pitch);
@@ -733,7 +811,7 @@ void gui_gfx_present_rect(const gui_surface_t *surface, gui_rect_t rect) {
     }
 
     if (gui_gfx_is_lfb_mode(info) && info->bpp == 24) {
-        gui_gfx_wait_vertical_retrace();
+        gui_gfx_present_sync(retrace_done);
         for (uint16_t y = (uint16_t)clip.y; y < clip.y + clip.h; y++) {
             volatile uint8_t *dst = (volatile uint8_t *)
                 (info->framebuffer + (uint32_t)y * info->pitch);

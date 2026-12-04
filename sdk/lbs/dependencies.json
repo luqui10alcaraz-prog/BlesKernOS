@@ -29,7 +29,8 @@
   "MEDIA": [
     "SYSTEM",
     "NGS",
-    "SOUND"
+    "SOUND",
+    "VISION"
   ],
   "PRINT": [
     "SYSTEM"

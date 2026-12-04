@@ -1,0 +1,21 @@
+--- a/dlls/wined3d/adapter_gl.c
++++ b/dlls/wined3d/adapter_gl.c
+@@ -3765,6 +3765,18 @@
+         }
+     }
+ 
++    /* Validate the FBO requirement before fixup_extensions() runs probes
++     * that call these entry points. The caller can reject this GL adapter
++     * and DirectDraw can try its 2D adapter. */
++    if (!gl_info->supported[EXT_FRAMEBUFFER_OBJECT]
++            || !gl_info->fbo_ops.glGenFramebuffers || !gl_info->fbo_ops.glBindFramebuffer
++            || !gl_info->fbo_ops.glFramebufferTexture2D || !gl_info->fbo_ops.glCheckFramebufferStatus
++            || !gl_info->fbo_ops.glDeleteFramebuffers)
++    {
++        WARN("OpenGL framebuffer objects are unavailable or incomplete.\n");
++        return FALSE;
++    }
++
+     gl_info->wrap_lookup[WINED3D_TADDRESS_WRAP - WINED3D_TADDRESS_WRAP] = GL_REPEAT;
+     gl_info->wrap_lookup[WINED3D_TADDRESS_MIRROR - WINED3D_TADDRESS_WRAP] =
+             gl_info->supported[ARB_TEXTURE_MIRRORED_REPEAT] ? GL_MIRRORED_REPEAT_ARB : GL_REPEAT;

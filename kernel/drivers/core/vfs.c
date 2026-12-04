@@ -12,6 +12,7 @@
 #include "../../include/task.h"
 #include "../../include/w3_profile.h"
 #include "../../include/bfs4.h"
+#include "../../include/vfs_network.h"
 
 #define VFS_LISTDIR_HARD_LIMIT 8192U
 
@@ -25,7 +26,8 @@ typedef struct {
 
 typedef enum {
     VFS_FILE_FAT = 0,
-    VFS_FILE_ISO9660
+    VFS_FILE_ISO9660,
+    VFS_FILE_REMOTE
 } vfs_file_source_t;
 
 /* BLES_WINE_SFX_IO_CACHE_FIX_20260723
@@ -49,13 +51,18 @@ typedef struct {
     uint32_t offset;
     uint64_t device, inode;
     char path[VFS_MAX_PATH];
+    char *confined_anchor;
+    uint64_t anchor_device,anchor_inode;
     vfs_file_source_t source;
+    bool remote_busy;
+    uint32_t remote_owner,remote_busy_process;
     union {
         struct {
             fat_dir_entry_t entry;
             fat_fs_t fs;
         } fat;
         iso9660_entry_t iso;
+        struct { uint32_t size,slot;bool directory; } remote;
     } entry;
     uint8_t *cache;
     uint32_t cache_size;
@@ -64,6 +71,7 @@ typedef struct {
     bool cache_loaded;
     bool cache_dirty;
     bool cache_append_only;
+    bool cache_bypassed;
     fat_dir_entry_t *dir_cache;
     fat_dir_metadata_t *dir_metadata;
     uint32_t dir_cache_count;
@@ -133,6 +141,11 @@ static uint32_t g_vfs_writeback_maps;
 static void vfs_private_invalidate(const char *path);
 static bool vfs_mapping_attach(vfs_shared_mapping_t *m, int fd, bool writable);
 static bool vfs_stream_file(const vfs_file_t *file, uint32_t size);
+
+static bool vfs_can_stream(const vfs_file_t *file) {
+    return file && !file->unlinked && file->source == VFS_FILE_FAT &&
+           file->entry.fat.fs.type == FAT_TYPE_BFS4;
+}
 /* Most path lookups have no pending writes. Avoid scanning every open file
  * and mapping in that common case; VFS operations hold the VFS domain. */
 static uint32_t g_vfs_dirty_files;
@@ -251,6 +264,13 @@ static void vfs_drop_dir_cache(vfs_file_t *file) {
 
 static bool vfs_load_fat_dir_cache(vfs_file_t *file) {
     uint32_t capacity = FAT_MAX_DIR_ENTRIES, count;
+#if BLESK_WINE_LOW_RAM_EXPERIMENT
+    /* On the 64 MiB laboratory profile avoid reserving 128 large directory
+     * records for a small directory. Keep the existing doubling and hard
+     * limit, so larger directories still retain every entry and metadata. */
+    if(mm_physical_top()>=56U*1024U*1024U && mm_physical_top()<72U*1024U*1024U)
+        capacity=16U;
+#endif
     if (!file || file->source != VFS_FILE_FAT ||
         !file->entry.fat.entry.is_directory) return false;
     if (file->dir_cache_loaded) return true;
@@ -369,6 +389,7 @@ static bool vfs_flush_file(vfs_file_t *file) {
         g_vfs_last_error = "invalid VFS file handle";
         return false;
     }
+    if(file->source==VFS_FILE_REMOTE)return true;
     vfs_shared_mapping_t *shared=vfs_shared_for_file(file);
     if(shared)return vfs_shared_sync(shared);
     if(file->unlinked)return true;
@@ -502,6 +523,7 @@ static bool vfs_select_fat(const char *full, fat_fs_t *fs,
     int32_t free_slot = -1;
 
     if (!full || !fs || full[0] != '/') return false;
+    if (vfs_network_contains(full)) return false;
     rest = full + 1;
     while (rest[length] && rest[length] != '/' && length + 1 < sizeof(name))
         length++;
@@ -884,6 +906,10 @@ bool vfs_chdir(const char *path) {
                 path ? path : "(null)", task_current_cwd());
         return false;
     }
+    if(vfs_network_contains(full)) {
+        vfs_dir_entry_t remote;
+        return vfs_network_stat(full,&remote) && remote.type==VFS_NODE_DIR && task_set_current_cwd(full);
+    }
     if (vfs_iso_path(full, &iso_path)) {
         if (!iso9660_resolve(iso_path, &iso_entry) ||
             !iso_entry.is_directory) {
@@ -936,6 +962,8 @@ if (!path || !path[0])
     path = ".";
 
 if (!vfs_normalize_path(path, full)) return false;
+
+if (vfs_network_contains(full))return vfs_network_list(full,entries,max_entries,count);
 
 if (vfs_iso_path(full, &iso_path)) {
     if (max_entries == 0U) { *count = 0U; return true; }
@@ -1045,6 +1073,104 @@ if (!fat_list_dir(&fs, &dir, fat_entries, max_entries, &found)) {
     return true;
 }
 
+/* Only accepts relative paths with normal components.  Keep the path check,
+ * symlink resolution, and open in one VFS-domain critical section. */
+static bool vfs_resolve_confined(const char *root, const char *relative,
+                                 bool allow_root, bool follow_final, char target[VFS_MAX_PATH]) {
+    char canonical_root[VFS_MAX_PATH], joined[VFS_MAX_PATH];
+    vfs_dir_entry_t root_entry;
+    uint32_t root_len, rel_len=0, component=0;
+    if (!root || root[0]!='/' || !relative || !vfs_normalize_path(root,canonical_root) ||
+        canonical_root[0]!='/' || !canonical_root[1] ||
+        !vfs_stat(canonical_root,&root_entry) || root_entry.type!=VFS_NODE_DIR) return false;
+    root_len=(uint32_t)kstrlen(canonical_root);
+    while (relative[rel_len]) {
+        uint8_t c=(uint8_t)relative[rel_len];
+        if (c<32U || c==127U || c=='\\' || c==':') return false;
+        if (c=='/') {
+            if (!component || (component==1U && relative[rel_len-1U]=='.') ||
+                (component==2U && relative[rel_len-1U]=='.' && relative[rel_len-2U]=='.')) return false;
+            component=0;
+        } else component++;
+        if (++rel_len>=VFS_MAX_PATH) return false;
+    }
+    if (rel_len && (!component || (component==1U && relative[rel_len-1U]=='.') ||
+        (component==2U && relative[rel_len-1U]=='.' && relative[rel_len-2U]=='.'))) return false;
+    if (!rel_len && !allow_root) return false;
+    if (root_len+rel_len+(rel_len ? 1U : 0U)>=sizeof(joined)) return false;
+    kmemcpy(joined,canonical_root,root_len);
+    if (rel_len) joined[root_len++]='/';
+    kmemcpy(joined+root_len,relative,rel_len+1U);
+    if (!(follow_final ? vfs_normalize_path(joined,target) : vfs_normalize_nofollow(joined,target))) return false;
+    uint32_t prefix_len=(uint32_t)kstrlen(canonical_root);
+    if (kstrncmp(target,canonical_root,prefix_len)!=0 ||
+        (target[prefix_len] && target[prefix_len]!='/')) return false;
+    return true;
+}
+int vfs_open_confined(const char *root, const char *relative, uint32_t flags) {
+    char target[VFS_MAX_PATH];
+    const uint32_t allowed=VFS_O_RDWR|VFS_O_CREATE|VFS_O_TRUNC|VFS_O_DIRECTORY|VFS_O_EXCL;
+    if ((flags & ~allowed) || !(flags & VFS_O_RDWR) ||
+        ((flags & VFS_O_EXCL) && (!(flags & VFS_O_CREATE) || !(flags & VFS_O_WRONLY))) ||
+        !vfs_resolve_confined(root,relative,(flags & VFS_O_DIRECTORY)!=0,true,target)) return -1;
+    int fd=vfs_open(target,flags);
+    if(fd>=0 && (flags & VFS_O_EXCL)) {
+        uint64_t device,inode;
+        if(!vfs_fd_identity(fd,&device,&inode)){vfs_close(fd);return -1;}
+    }
+    return fd;
+}
+bool vfs_listdir_confined(const char *root,const char *relative,
+                          vfs_dir_entry_t *entries,uint32_t max_entries,uint32_t *count) {
+    char target[VFS_MAX_PATH];
+    if (!vfs_resolve_confined(root,relative,true,true,target)) return false;
+    return vfs_listdir(target,entries,max_entries,count);
+}
+bool vfs_listdir_page_confined(const char *root,const char *relative,uint32_t start,
+                               vfs_dir_entry_t *entries,uint32_t capacity,uint32_t *count,bool *more) {
+    char target[VFS_MAX_PATH];fat_fs_t fs;fat_dir_entry_t directory,*page;
+    const char *inner,*iso_path;uint32_t found=0;
+    if(!entries || !count || !more || !capacity || capacity>64U ||
+       !vfs_resolve_confined(root,relative,true,true,target))return false;
+    if(vfs_iso_path(target,&iso_path)) {
+        /* The optical driver exposes only whole-prefix enumeration. */
+        if(start>8191U || capacity>8191U-start)return false;
+        uint32_t want=start+capacity+1U;
+        vfs_dir_entry_t *all=kmalloc(want*sizeof(*all));if(!all)return false;
+        bool ok=vfs_listdir(target,all,want,&found);
+        uint32_t available=found>start ? found-start : 0;
+        uint32_t take=available>capacity ? capacity : available;
+        if(ok)for(uint32_t i=0;i<take;i++)entries[i]=all[start+i];
+        kfree(all);if(!ok)return false;
+        *count=take;*more=available>capacity;return true;
+    }
+    if(!vfs_select_fat(target,&fs,&inner))return false;
+    fat_dir_entry_t *dir=NULL;
+    if(!vfs_fat_path_is_root(inner)) {
+        if(!fat_resolve_path(&fs,inner,&directory) || !directory.is_directory)return false;
+        dir=&directory;
+    }
+    page=kmalloc(capacity*sizeof(*page));if(!page)return false;
+    bool ok=fat_list_dir_page(&fs,dir,start,page,capacity,&found,more);
+    if(ok)for(uint32_t i=0;i<found;i++) {
+        kmemset(&entries[i],0,sizeof(entries[i]));
+        kstrncpy(entries[i].name,page[i].name,sizeof(entries[i].name)-1U);
+        entries[i].size=page[i].size;
+        entries[i].type=page[i].is_directory ? VFS_NODE_DIR : VFS_NODE_FILE;
+        entries[i].attributes=page[i].attributes;
+    }
+    kfree(page);if(!ok || found>capacity)return false;
+    *count=found;return true;
+}
+bool vfs_mkdir_confined(const char *root,const char *relative) {
+    char target[VFS_MAX_PATH];
+    return vfs_resolve_confined(root,relative,false,true,target) && vfs_mkdir(target);
+}
+bool vfs_remove_confined(const char *root,const char *relative) {
+    char target[VFS_MAX_PATH];
+    return vfs_resolve_confined(root,relative,false,false,target) && vfs_remove(target);
+}
+
 int vfs_open(const char *path, uint32_t flags) {
     W3P_SCOPE(W3P_VFS_OPEN, 0U);
     fat_fs_t fs;
@@ -1060,6 +1186,28 @@ int vfs_open(const char *path, uint32_t flags) {
         return vfs_open_failure(path, flags, "path normalization failed");
     if ((flags & VFS_O_RDWR) == 0U) flags |= VFS_O_RDONLY;
     writable = vfs_flags_writable(flags);
+    if ((flags & VFS_O_EXCL) && (!(flags & VFS_O_CREATE) || !writable))
+        return vfs_open_failure(full,flags,"exclusive open requires writable create");
+
+    if(vfs_network_contains(full)) {
+        vfs_dir_entry_t remote;
+        if(writable || (flags&(VFS_O_CREATE|VFS_O_TRUNC|VFS_O_EXCL)))
+            return vfs_open_failure(full,flags,"network writes not available");
+        if(!vfs_network_stat(full,&remote) ||
+           (remote.type==VFS_NODE_DIR && !(flags&VFS_O_DIRECTORY)))
+            return vfs_open_failure(full,flags,"network file unavailable or directory");
+        int slot=vfs_network_pin(full);if(slot<0)return -1;
+        for(int i=0;i<VFS_MAX_OPEN_FILES;i++)if(!g_files[i].used) {
+            vfs_file_t *file=&g_files[i];kmemset(file,0,sizeof(*file));
+            file->used=true;file->references=1;file->flags=flags;file->source=VFS_FILE_REMOTE;
+            file->entry.remote.size=remote.size;file->entry.remote.slot=(uint32_t)slot;
+            file->entry.remote.directory=remote.type==VFS_NODE_DIR;
+            kstrncpy(file->path,full,sizeof(file->path)-1U);
+            if(++g_vfs_open_files>g_vfs_open_peak)g_vfs_open_peak=g_vfs_open_files;
+            vfs_notify(full,NULL,VFS_NOTIFY_OPEN,file->entry.remote.directory);return i;
+        }
+        vfs_network_unpin((uint32_t)slot);return -1;
+    }
 
     if (!vfs_sync_path(full, NULL))
         return vfs_open_failure(full, flags, "pending write flush failed");
@@ -1071,6 +1219,8 @@ int vfs_open(const char *path, uint32_t flags) {
         if (!vfs_select_fat(full, &fs, &fat_path))
             return vfs_open_failure(full, flags, "FAT volume selection failed");
         exists = fat_resolve_path(&fs, fat_path, &entry);
+        if (exists && (flags & VFS_O_EXCL))
+            return vfs_open_failure(full, flags, "exclusive target already exists");
         if (exists && entry.is_directory)
             return vfs_open_failure(full, flags, "target is a directory");
         if (!exists && !(flags & VFS_O_CREATE))
@@ -1202,6 +1352,13 @@ static int vfs_read_internal(int fd, void *buffer, uint32_t size) {
     if (!file->used || !vfs_flags_readable(file->flags)) return -1;
     if (vfs_is_directory(fd)) return -21;
     if (!size) return 0;
+    if(file->source==VFS_FILE_REMOTE) {
+        if(file->remote_busy || !vfs_retain(fd))return -1;
+        file->remote_busy=true;file->remote_busy_process=task_current_process_id();
+        int n=vfs_network_read(file->path,file->offset,buffer,size);
+        file->remote_busy=false;file->remote_busy_process=0;if(n>0)file->offset+=(uint32_t)n;
+        (void)vfs_close(fd);return n;
+    }
     vfs_shared_mapping_t *shared=vfs_shared_for_file(file);
     if (!shared && g_private_entries) {
         if (!vfs_sync_path(file->path,file) ||
@@ -1236,6 +1393,7 @@ static int vfs_read_internal(int fd, void *buffer, uint32_t size) {
          * reads and small files still use the existing full-file cache. */
         if (!file->cache_loaded && !vfs_cache_load(file, must_cache)) {
             if (must_cache) return -1;
+            if (vfs_can_stream(file)) file->cache_bypassed = true;
         } else {
             if (file->offset >= file->cache_size) return 0;
             available = file->cache_size - file->offset;
@@ -1254,7 +1412,7 @@ static int vfs_read_internal(int fd, void *buffer, uint32_t size) {
 
 int vfs_read(int fd,void *buffer,uint32_t size) {
     int result=vfs_read_internal(fd,buffer,size);
-    if(result>0 && !g_files[fd].unlinked)
+    if(result>0 && g_files[fd].used && !g_files[fd].unlinked)
         vfs_notify(g_files[fd].path,NULL,VFS_NOTIFY_ACCESS,false);
     return result;
 }
@@ -1263,12 +1421,13 @@ static bool vfs_stream_file(const vfs_file_t *file, uint32_t size) {
     /* Wine's registry is written in small stdio chunks. Streaming as soon
      * as it crosses 1 MiB journals every subsequent chunk separately. Keep
      * a bounded full-file cache on hosts with room; close/fsync still flush
-     * durably, and small-memory machines retain the original threshold. */
-    uint32_t threshold=mm_total_bytes()>=128U*1024U*1024U
+     * durably. With a compact identity heap, stream large files before
+     * repeatedly trying to allocate a cache that cannot fit. */
+    uint32_t threshold=mm_total_bytes()>=128U*1024U*1024U &&
+        mm_heap_size()>48U*1024U*1024U
         ? 8U*VFS_STREAM_THRESHOLD : VFS_STREAM_THRESHOLD;
-    return file && !file->unlinked && file->source == VFS_FILE_FAT &&
-           file->entry.fat.fs.type == FAT_TYPE_BFS4 &&
-           (size > threshold || file->entry.fat.entry.size > threshold);
+    return vfs_can_stream(file) && (file->cache_bypassed ||
+           size > threshold || file->entry.fat.entry.size > threshold);
 }
 
 /* Flush dirty aliases before bypassing the full-file cache. Refresh all open
@@ -1285,6 +1444,15 @@ static int vfs_stream_write(vfs_file_t *file, const void *buffer, uint32_t size)
     if (!ok) return -1;
     file->offset += size;
     return (int)size;
+}
+
+static int vfs_write_after_cache_failure(vfs_file_t *file, const void *buffer,
+                                         uint32_t size) {
+    if (!vfs_can_stream(file)) return -1;
+    /* Keep streaming on this description. Retrying the full cache for every
+     * small write repeats the failed allocation and reloads the same data. */
+    file->cache_bypassed = true;
+    return vfs_stream_write(file, buffer, size);
 }
 
 static int vfs_write_internal(int fd, const void *buffer, uint32_t size) {
@@ -1313,14 +1481,12 @@ static int vfs_write_internal(int fd, const void *buffer, uint32_t size) {
     if (vfs_stream_file(file, end)) return vfs_stream_write(file, buffer, size);
     if (!vfs_sync_path(file->path, file)) return -1;
     if (!vfs_cache_load(file, true))
-        return file->entry.fat.fs.type==FAT_TYPE_BFS4
-            ? vfs_stream_write(file,buffer,size) : -1;
+        return vfs_write_after_cache_failure(file, buffer, size);
 
     end = file->offset + size;
     if (end < file->offset || end > VFS_WRITE_CACHE_LIMIT) return -1;
     if (!vfs_cache_reserve(file, end, VFS_WRITE_CACHE_LIMIT))
-        return file->entry.fat.fs.type==FAT_TYPE_BFS4
-            ? vfs_stream_write(file,buffer,size) : -1;
+        return vfs_write_after_cache_failure(file, buffer, size);
     if (file->offset > file->cache_size)
         kmemset(file->cache + file->cache_size, 0,
                 file->offset - file->cache_size);
@@ -1378,6 +1544,7 @@ bool vfs_close(int fd) {
     W3P_SCOPE(W3P_VFS_CLOSE, 0U);
     bool ok;
     if (fd < 0 || fd >= VFS_MAX_OPEN_FILES || !g_files[fd].used) return false;
+    if(g_files[fd].remote_busy && g_files[fd].references<=1U)return false;
     if (g_files[fd].references > 1U) {
         g_files[fd].references--;
         return true;
@@ -1389,6 +1556,8 @@ bool vfs_close(int fd) {
                    vfs_is_directory(fd));
     vfs_drop_cache(&g_files[fd]);
     vfs_drop_dir_cache(&g_files[fd]);
+    if(g_files[fd].confined_anchor)kfree(g_files[fd].confined_anchor);
+    if(g_files[fd].source==VFS_FILE_REMOTE)vfs_network_unpin(g_files[fd].entry.remote.slot);
     kmemset(&g_files[fd], 0, sizeof(g_files[fd]));
     g_vfs_open_files--;
     return ok;
@@ -1399,6 +1568,33 @@ bool vfs_retain(int fd) {
         g_files[fd].references == 0xFFFFFFFFU) return false;
     g_files[fd].references++;
     return true;
+}
+void vfs_remote_note_native_owner(int fd,uint32_t process_id) {
+    if(fd>=0 && fd<VFS_MAX_OPEN_FILES && g_files[fd].used &&
+       g_files[fd].source==VFS_FILE_REMOTE && !g_files[fd].remote_owner)
+        g_files[fd].remote_owner=process_id;
+}
+bool vfs_remote_native_close(int fd,uint32_t process_id) {
+    bool owned=fd>=0 && fd<VFS_MAX_OPEN_FILES && g_files[fd].used &&
+        g_files[fd].source==VFS_FILE_REMOTE && g_files[fd].remote_owner==process_id;
+    bool closed=vfs_close(fd);
+    if(closed && owned && g_files[fd].used)g_files[fd].remote_owner=0;
+    return closed;
+}
+void vfs_remote_native_process_cleanup(uint32_t process_id) {
+    if(!process_id)return;
+    for(int fd=0;fd<VFS_MAX_OPEN_FILES;fd++) {
+        vfs_file_t *f=&g_files[fd];
+        if(!f->used || f->source!=VFS_FILE_REMOTE)continue;
+        /* The reaper calls this only after the process has no live threads.
+         * Recover a read's temporary retain if that thread did not unwind. */
+        if(f->remote_busy && f->remote_busy_process==process_id) {
+            f->remote_busy=false;f->remote_busy_process=0;(void)vfs_close(fd);
+        }
+        if(f->used && f->source==VFS_FILE_REMOTE && f->remote_owner==process_id) {
+            f->remote_owner=0;(void)vfs_close(fd);
+        }
+    }
 }
 
 vfs_page_reference_t *vfs_page_reference_acquire(int fd) {
@@ -1491,6 +1687,7 @@ int32_t vfs_seek(int fd, int32_t offset, uint32_t origin) {
     uint32_t size;
     if (fd < 0 || fd >= VFS_MAX_OPEN_FILES || !g_files[fd].used) return -1;
     file = &g_files[fd];
+    if(file->source==VFS_FILE_REMOTE && file->remote_busy)return -1;
     size=(uint32_t)vfs_size(fd);
     if (origin == 0U) base = 0;
     else if (origin == 1U) base = file->offset;
@@ -1512,6 +1709,7 @@ int32_t vfs_size(int fd) {
     vfs_file_t *file;
     if (fd < 0 || fd >= VFS_MAX_OPEN_FILES || !g_files[fd].used) return -1;
     file = &g_files[fd];
+    if(file->source==VFS_FILE_REMOTE)return (int32_t)file->entry.remote.size;
     vfs_shared_mapping_t *shared=vfs_shared_for_file(file);
     if(shared)return (int32_t)shared->size;
     return (int32_t)(file->source == VFS_FILE_ISO9660 ? file->entry.iso.size
@@ -1574,8 +1772,9 @@ bool vfs_stat(const char *path, vfs_dir_entry_t *out) {
     iso9660_entry_t iso_entry;
     char full[VFS_MAX_PATH];
     const char *inner;
-    if (!path || !out || !vfs_normalize_path(path, full) ||
-        !vfs_sync_path(full, NULL)) return false;
+    if (!path || !out || !vfs_normalize_path(path, full)) return false;
+    if (vfs_network_contains(full))return vfs_network_stat(full,out);
+    if (!vfs_sync_path(full, NULL)) return false;
     kmemset(out, 0, sizeof(*out));
     if (vfs_iso_path(full, &inner)) {
         if (!iso9660_resolve(inner, &iso_entry)) return false;
@@ -1607,6 +1806,7 @@ const char *vfs_fd_path(int fd) {
 }
 bool vfs_is_directory(int fd) {
     if (!vfs_fd_path(fd)) return false;
+    if(g_files[fd].source==VFS_FILE_REMOTE)return g_files[fd].entry.remote.directory;
     return g_files[fd].source==VFS_FILE_FAT ? g_files[fd].entry.fat.entry.is_directory :
         g_files[fd].entry.iso.is_directory;
 }
@@ -1694,6 +1894,7 @@ bool vfs_identity(const char *path,uint64_t *device,uint64_t *inode) {
 bool vfs_fd_identity(int fd,uint64_t *device,uint64_t *inode) {
     if (!vfs_fd_path(fd)) return false;
     vfs_file_t *f=&g_files[fd];
+    if(f->source==VFS_FILE_REMOTE)return false;
     if (!f->inode && !vfs_identity(f->path,&f->device,&f->inode)) return false;
     *device=f->device; *inode=f->inode; return true;
 }
@@ -1704,7 +1905,8 @@ static uint32_t vfs_private_budget(void) {
 }
 
 static vfs_shared_mapping_t *vfs_private_find(vfs_file_t *file, bool idle) {
-    for(unsigned i=0;i<VFS_PRIVATE_MAP_SLOTS;i++) {
+    unsigned limit=vfs_private_map_limit();
+    for(unsigned i=0;i<limit;i++) {
         vfs_shared_mapping_t *m=&g_private_maps[i];
         if(m->backing && (idle || m->references) &&
            (!m->stale || (m->unlinked && file->unlinked)) &&
@@ -1716,7 +1918,8 @@ static vfs_shared_mapping_t *vfs_private_find(vfs_file_t *file, bool idle) {
 static vfs_shared_mapping_t *vfs_shared_for_file(vfs_file_t *file) {
     if(!file || !file->used || (!g_vfs_shared_file_maps && !g_private_entries))return NULL;
     if(!file->inode && !vfs_identity(file->path,&file->device,&file->inode))return NULL;
-    for(unsigned i=0;i<VFS_SHARED_MAP_SLOTS;i++) {
+    unsigned limit=vfs_shared_map_limit();
+    for(unsigned i=0;i<limit;i++) {
         vfs_shared_mapping_t *m=&g_shared_maps[i];
         if(m->references && m->fd>=0 && m->device==file->device && m->inode==file->inode)return m;
     }
@@ -2056,7 +2259,7 @@ int vfs_transfer_check(const char *source,const char *directory) {
     return 1;
 }
 
-bool vfs_rename(const char *old_path, const char *new_path) {
+static bool vfs_rename_internal(const char *old_path, const char *new_path, bool replace) {
     fat_fs_t old_fs, new_fs;
     fat_dir_entry_t replaced_entry;
     char old_full[VFS_MAX_PATH], new_full[VFS_MAX_PATH];
@@ -2071,10 +2274,11 @@ bool vfs_rename(const char *old_path, const char *new_path) {
         !vfs_select_fat(new_full, &new_fs, &new_inner) ||
         old_fs.device != new_fs.device || old_fs.volume_lba != new_fs.volume_lba)
         return false;
-    if (path_component_equals_ci(old_full, new_full)) return true;
+    if (path_component_equals_ci(old_full, new_full)) return replace;
     fat_dir_entry_t source_entry;
     bool directory=g_vfs_change_sink && fat_resolve_path(&old_fs,old_inner,&source_entry) && source_entry.is_directory;
     bool replacing = fat_resolve_path(&new_fs, new_inner, &replaced_entry);
+    if (replacing && !replace) return false;
     uint64_t replaced_device = 0, replaced_position = 0;
     if (replacing) {
         if (replaced_entry.is_directory) return false;
@@ -2147,6 +2351,101 @@ bool vfs_rename(const char *old_path, const char *new_path) {
             kstrcpy(r->file.path,renamed);
     vfs_notify(old_full,new_full,VFS_NOTIFY_MOVE_SELF,directory);
     return true;
+}
+bool vfs_rename(const char *old_path, const char *new_path) {
+    return vfs_rename_internal(old_path,new_path,true);
+}
+bool vfs_rename_confined(const char *root,const char *old_relative,const char *new_relative) {
+    char old_target[VFS_MAX_PATH],new_target[VFS_MAX_PATH];
+    return vfs_resolve_confined(root,old_relative,false,false,old_target) &&
+           vfs_resolve_confined(root,new_relative,false,false,new_target) &&
+           vfs_rename_internal(old_target,new_target,false);
+}
+/* Consume an exclusively created temporary descriptor. Identity checking,
+ * close, no-replace rename and cleanup all run under KDOMAIN_VFS. Never
+ * delete or publish a different file that has replaced the temporary name. */
+bool vfs_finish_confined(const char *root,const char *temporary,const char *destination,
+                         int fd,bool commit) {
+    char temp[VFS_MAX_PATH],dest[VFS_MAX_PATH];
+    uint64_t device=0,inode=0,path_device=0,path_inode=0;
+    if(fd<0 || fd>=VFS_MAX_OPEN_FILES || !g_files[fd].used ||
+       !(g_files[fd].flags&VFS_O_EXCL) || g_files[fd].references!=1U)return false;
+    bool valid=vfs_resolve_confined(root,temporary,false,false,temp) &&
+        (!commit || vfs_resolve_confined(root,destination,false,false,dest)) &&
+        vfs_fd_identity(fd,&device,&inode) &&
+        vfs_identity_nofollow(temp,&path_device,&path_inode) &&
+        device==path_device && inode==path_inode && !g_files[fd].unlinked;
+    bool closed=vfs_close(fd);
+    if(!valid)return false;
+    bool ok=closed && (!commit || vfs_rename_internal(temp,dest,false));
+    if(!commit || !ok) {
+        if(vfs_identity_nofollow(temp,&path_device,&path_inode) &&
+           device==path_device && inode==path_inode) {
+            bool removed=vfs_remove(temp);
+            if(!commit)ok=closed && removed;
+        } else ok=false;
+    }
+    return ok;
+}
+/* A share anchor pins the identity and canonical location chosen by the
+ * publisher. Replacing, moving or redirecting its directory invalidates all
+ * subsequent operations, even if another directory takes the same name. */
+int vfs_confined_anchor_open(const char *root) {
+    int fd=vfs_open_confined(root,"",VFS_O_RDONLY|VFS_O_DIRECTORY);
+    if(fd<0)return -1;
+    vfs_file_t *file=&g_files[fd];fat_fs_t fs;const char *inner;
+    if((vfs_iso_path(file->path,&inner) && (!inner[0] || (inner[0]=='/' && !inner[1]))) ||
+       (vfs_select_fat(file->path,&fs,&inner) && vfs_fat_path_is_root(inner)) ||
+       !vfs_fd_identity(fd,&file->anchor_device,&file->anchor_inode)) {
+        vfs_close(fd);return -1;
+    }
+    uint32_t length=(uint32_t)kstrlen(file->path)+1U;
+    file->confined_anchor=kmalloc(length);
+    if(!file->confined_anchor){vfs_close(fd);return -1;}
+    kmemcpy(file->confined_anchor,file->path,length);return fd;
+}
+static const char *vfs_confined_anchor_path(int fd) {
+    char canonical[VFS_MAX_PATH];uint64_t device,inode;
+    if(fd<0 || fd>=VFS_MAX_OPEN_FILES || !g_files[fd].used || g_files[fd].unlinked ||
+       !g_files[fd].confined_anchor || !vfs_is_directory(fd) ||
+       !vfs_normalize_path(g_files[fd].confined_anchor,canonical) ||
+       !path_component_equals_ci(canonical,g_files[fd].confined_anchor) ||
+       !vfs_identity_nofollow(canonical,&device,&inode) ||
+       device!=g_files[fd].anchor_device || inode!=g_files[fd].anchor_inode)return NULL;
+    return g_files[fd].confined_anchor;
+}
+bool vfs_confined_anchor_retain(int fd) {
+    return vfs_confined_anchor_path(fd) && vfs_retain(fd);
+}
+int vfs_open_anchored(int anchor,const char *relative,uint32_t flags) {
+    const char *root=vfs_confined_anchor_path(anchor);
+    return root ? vfs_open_confined(root,relative,flags) : -1;
+}
+bool vfs_listdir_page_anchored(int anchor,const char *relative,uint32_t start,
+                               vfs_dir_entry_t *entries,uint32_t capacity,uint32_t *count,bool *more) {
+    const char *root=vfs_confined_anchor_path(anchor);
+    return root && vfs_listdir_page_confined(root,relative,start,entries,capacity,count,more);
+}
+bool vfs_mkdir_anchored(int anchor,const char *relative) {
+    const char *root=vfs_confined_anchor_path(anchor);
+    return root && vfs_mkdir_confined(root,relative);
+}
+bool vfs_remove_anchored(int anchor,const char *relative) {
+    const char *root=vfs_confined_anchor_path(anchor);
+    return root && vfs_remove_confined(root,relative);
+}
+bool vfs_rename_anchored(int anchor,const char *from,const char *to) {
+    const char *root=vfs_confined_anchor_path(anchor);
+    return root && vfs_rename_confined(root,from,to);
+}
+bool vfs_finish_anchored(int anchor,const char *temp,const char *dest,int fd,bool commit) {
+    const char *root=vfs_confined_anchor_path(anchor);
+    if(!root) {
+        if(fd>=0 && fd<VFS_MAX_OPEN_FILES && g_files[fd].used && (g_files[fd].flags&VFS_O_EXCL))
+            (void)vfs_close(fd);
+        return false;
+    }
+    return vfs_finish_confined(root,temp,dest,fd,commit);
 }
 
 bool vfs_get_space(uint64_t *total_bytes, uint64_t *free_bytes) {
@@ -2292,6 +2591,36 @@ static bool vfs_read_cached_image(const char *path,void *data,uint32_t size) {
     return copied;
 }
 
+/* Only the disk transfer uses this narrower lifetime. Metadata/cache work and
+ * publication of the owned output buffer remain inside the caller's domains.
+ * BFS4 serializes inode, extent, mount and read-ahead state independently;
+ * FAT/ISO do not yet offer the same pin, so retain their existing locking. */
+static bool vfs_read_all_disk(const fat_fs_t *fs, const fat_dir_entry_t *entry,
+                              const iso9660_entry_t *iso, void *data,
+                              uint32_t size, uint32_t *done) {
+    if (iso) return iso9660_read_at(iso, 0U, data, size, done);
+    kernel_domain_snapshot_t snapshot;
+    uint32_t mask = kernel_domains_held_mask();
+    bool dropped = false;
+    if (fs->type == FAT_TYPE_BFS4 && mask &&
+        !(mask & ~(KDOMAIN_TASK | KDOMAIN_VFS))) {
+        bfs4_read_snapshot_t guard = bfs4_read_snapshot_begin(fs, entry);
+        if (guard == BFS4_READ_SNAPSHOT_INVALID) return false;
+        if (guard == BFS4_READ_SNAPSHOT_PINNED) {
+            kernel_domains_drop_current(&snapshot);
+            dropped = true;
+        }
+    }
+    bool ok = fat_read_file_at(fs, entry, 0U, data, size, done);
+    if (dropped) {
+        /* A writer can own VFS while waiting for BFS4. Unlock BFS4 first so
+         * restoring VFS cannot invert that order and deadlock the writer. */
+        bfs4_read_snapshot_end();
+        kernel_domains_restore(&snapshot);
+    }
+    return ok;
+}
+
 bool vfs_read_all(const char *path, void **buffer, uint32_t *size) {
     fat_fs_t fs;
     fat_dir_entry_t entry;
@@ -2307,7 +2636,25 @@ bool vfs_read_all(const char *path, void **buffer, uint32_t *size) {
     if (!buffer || !size) return false;
     *buffer = NULL;
     *size = 0;
-    if (!vfs_normalize_path(path, full) || !vfs_sync_path(full, NULL)) return false;
+    if (!vfs_normalize_path(path, full)) return false;
+    if(vfs_network_contains(full)) {
+        int fd=vfs_open(full,VFS_O_RDONLY);if(fd<0)return false;
+        uint32_t owner=task_current_process_id();vfs_remote_note_native_owner(fd,owner);
+        int32_t remote_size=vfs_size(fd);uint32_t done=0;
+        if(remote_size<0){(void)vfs_remote_native_close(fd,owner);return false;}
+        uint8_t *remote=kmalloc((uint32_t)remote_size+1U);
+        if(!remote){(void)vfs_remote_native_close(fd,owner);return false;}
+        (void)mm_set_allocation_subsystem(remote,MM_SUBSYSTEM_VFS);
+        while(done<(uint32_t)remote_size) {
+            int n=vfs_read(fd,remote+done,(uint32_t)remote_size-done);
+            if(n<=0)break;
+            done+=(uint32_t)n;
+        }
+        bool closed=vfs_remote_native_close(fd,owner);
+        if(!closed || done!=(uint32_t)remote_size){kfree(remote);return false;}
+        remote[done]=0;*buffer=remote;*size=done;return true;
+    }
+    if (!vfs_sync_path(full, NULL)) return false;
     if (vfs_iso_path(full, &iso_path)) {
         if (!iso9660_resolve(iso_path, &iso_entry) ||
             iso_entry.is_directory) return false;
@@ -2337,11 +2684,9 @@ bool vfs_read_all(const char *path, void **buffer, uint32_t *size) {
     bootsplash_pulse();
     if(vfs_read_cached_image(full,data,file_size)) {
         bytes_read=file_size;
-    } else if (from_iso) {
-        if (!iso9660_read_at(&iso_entry, 0U, data, file_size, &bytes_read))
-            bytes_read = 0U;
     } else {
-        if (!fat_read_file_at(&fs, &entry, 0U, data, file_size, &bytes_read))
+        if (!vfs_read_all_disk(&fs, &entry, from_iso ? &iso_entry : NULL,
+                                data, file_size, &bytes_read))
             bytes_read = 0U;
     }
     bootsplash_pulse();

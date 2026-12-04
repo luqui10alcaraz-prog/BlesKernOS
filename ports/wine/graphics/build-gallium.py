@@ -50,6 +50,7 @@ def main():
     p.add_argument('--cache', type=Path, default=(Path.home()/'.cache/bleskernos-gallium' if str(ROOT).startswith('/mnt/') else ROOT/'build/wine/gallium'))
     p.add_argument('-j', type=int, default=2)
     p.add_argument('--package', action='store_true', help='install the GPU backend and runtime dependencies into the Wine package')
+    p.add_argument('--package-dir', type=Path, default=Path('ports/wine/package/wine-11.0-i386'))
     p.add_argument('--runtime-path', default='/WINEGATE/lib', help='runtime library search path')
     p.add_argument('--output', type=Path, help='output library')
     p.add_argument('--build-dir', default='build', help='build directory within the source cache')
@@ -129,6 +130,25 @@ struct pipe_screen *osmesa_create_screen(void) { return bles_virgl_create_screen
     generator.write_text(text)
     meson = source/'meson.build'
     text = meson.read_text()
+    # A Linux build host may have libdrm installed even though this package's
+    # only winsys is /dev/blesgfx. Auto-detection otherwise enables
+    # HAVE_LIBDRM in Gallium utilities and creates a host-dependent DT_NEEDED.
+    # Disable precisely that optional probe; do not rely on the host packages.
+    drm_probe = """if system_has_kms_drm
+  dep_libdrm = dependency(
+    'libdrm', version : '>=' + _drm_ver,
+    required : with_dri2 or with_dri or with_gbm
+  )
+else
+  # We should prevent libdrm from being available when the target doesn't have it to avoid transitive
+  # dependencies (such as vk-runtime) linking to it
+  dep_libdrm = null_dep
+endif"""
+    no_drm_probe = '# BlesKernOS: the native winsys does not use Linux DRM.\ndep_libdrm = null_dep'
+    if drm_probe in text:
+        text = text.replace(drm_probe, no_drm_probe, 1)
+    elif no_drm_probe not in text:
+        raise RuntimeError('Mesa libdrm detection block changed; refusing an unverified build')
     start = text.find('  if not with_gallium_swrast', text.index('if with_osmesa'))
     if start >= 0:
         end = text.index('  endif', start) + len('  endif')
@@ -195,7 +215,7 @@ cpp_args = ['-march=pentium3', '-mfpmath=387']
         if blocks: notices.append(str(path.relative_to(source))+'\n'+'\n'.join(blocks))
     out.with_suffix('.LICENSE').write_text('\n\n'.join(notices))
     if a.package:
-        package = ROOT/'ports/wine/package/wine-11.0-i386'
+        package = ROOT / a.package_dir
         lib = package/'rootfs/WINEGATE/lib'
         licenses = package/'licenses'
         lib.mkdir(parents=True, exist_ok=True); licenses.mkdir(parents=True, exist_ok=True)

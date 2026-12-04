@@ -15,14 +15,30 @@ bool bfs4_mount(fat_fs_t *fs, block_device_t *dev, uint32_t partition_lba);
 bool bfs4_format(block_device_t *dev, const char *label);
 bool bfs4_sync(const fat_fs_t *fs);
 bool bfs4_unmount(const fat_fs_t *fs);
+uint32_t bfs4_cache_reclaim(size_t needed);
+void bfs4_cache_defer_boot(void);
+void bfs4_cache_complete_boot(bool recovery);
 bool bfs4_repair(const fat_fs_t *fs,fat_repair_report_t *repair,fat_check_report_t *after);
 bool bfs4_check(const fat_fs_t *fs, fat_check_report_t *report);
 bool bfs4_resolve(const fat_fs_t *fs, const char *path, fat_dir_entry_t *entry);
 bool bfs4_list(const fat_fs_t *fs, const fat_dir_entry_t *dir,
                fat_dir_entry_t *entries, fat_dir_metadata_t *metadata,
                uint32_t capacity, uint32_t *count);
+bool bfs4_list_page(const fat_fs_t *fs, const fat_dir_entry_t *dir, uint32_t start,
+                    fat_dir_entry_t *entries, uint32_t capacity, uint32_t *count, bool *more);
 bool bfs4_read(const fat_fs_t *fs, const fat_dir_entry_t *entry,
                uint32_t offset, void *buffer, uint32_t length, uint32_t *done);
+typedef enum {
+    BFS4_READ_SNAPSHOT_INVALID = 0,
+    BFS4_READ_SNAPSHOT_PINNED,
+    BFS4_READ_SNAPSHOT_NESTED
+} bfs4_read_snapshot_t;
+/* Internal VFS bulk-read guard: pins inode/extents/mount before releasing
+ * coarse TASK/VFS domains. End only PINNED guards, before restoring domains.
+ * NESTED means the caller already owns BFS4; it must retain its domains. */
+bfs4_read_snapshot_t bfs4_read_snapshot_begin(const fat_fs_t *fs,
+                                              const fat_dir_entry_t *entry);
+void bfs4_read_snapshot_end(void);
 bool bfs4_write(fat_fs_t *fs, const char *path, const void *data, uint32_t size);
 bool bfs4_append(fat_fs_t *fs, const char *path, const void *data,
                  uint32_t old_size, uint32_t new_size);

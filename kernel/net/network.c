@@ -7,11 +7,32 @@
 static const net_device_ops_t *g_device;
 static const net_stack_ops_t *g_stack;
 static const net_tls_ops_t *g_tls;
+static net_dns_secondary_set_t g_secondary_dns_set;
+static net_dns_secondary_get_t g_secondary_dns_get;
 static net_rx_handler_t g_rx_handler;
 static uint32_t g_rx_packets;
 static uint32_t g_tx_packets;
 static uint32_t g_rx_dropped;
+static uint32_t g_rx_bytes, g_tx_bytes, g_tx_failed;
 static volatile uint32_t g_poll_lock;
+static void (*g_diagnostic)(void);
+
+void netdev_register_diagnostic(void (*diagnostic)(void)) { g_diagnostic=diagnostic; }
+bool netdev_diagnostic(void) {
+    if (!g_device || !g_diagnostic) return false;
+    g_diagnostic();
+    return true;
+}
+
+void network_register_secondary_dns(net_dns_secondary_set_t set,net_dns_secondary_get_t get) {
+    g_secondary_dns_set=set; g_secondary_dns_get=get;
+}
+bool network_set_secondary_dns(const uint8_t address[4]) {
+    return address && g_secondary_dns_set && g_secondary_dns_set(address);
+}
+bool network_get_secondary_dns(uint8_t address[4]) {
+    return address && g_secondary_dns_get && g_secondary_dns_get(address);
+}
 
 static void network_spin_unlock(volatile uint32_t *lock) {
     __sync_synchronize();
@@ -23,11 +44,13 @@ bool netdev_register(const net_device_ops_t *ops) {
         ops->mtu < 576U || ops->mtu > 1500U || g_device) return false;
     g_device = ops;
     g_rx_packets = g_tx_packets = g_rx_dropped = 0;
+    g_rx_bytes = g_tx_bytes = g_tx_failed = 0;
     return true;
 }
 
 void netdev_unregister(const net_device_ops_t *ops) {
     if (g_device == ops) {
+        g_diagnostic = NULL;
         g_device = NULL;
         g_rx_handler = NULL;
     }
@@ -37,8 +60,9 @@ bool netdev_present(void) { return g_device != NULL; }
 
 bool netdev_send(const void *frame, uint16_t length) {
     if (!g_device || !frame || length < 14U || length > NET_FRAME_MAX) return false;
-    if (!g_device->send(frame, length)) return false;
+    if (!g_device->send(frame, length)) { __sync_fetch_and_add(&g_tx_failed, 1U); return false; }
     __sync_fetch_and_add(&g_tx_packets, 1U);
+    __sync_fetch_and_add(&g_tx_bytes, length);
     return true;
 }
 
@@ -61,12 +85,22 @@ void netdev_poll(void) {
 
 void netdev_receive(const void *frame, uint16_t length) {
     if (!g_device || !frame || length < 14U || length > NET_FRAME_MAX) {
-        g_rx_dropped++;
+        __sync_fetch_and_add(&g_rx_dropped, 1U);
         return;
     }
-    g_rx_packets++;
+    __sync_fetch_and_add(&g_rx_packets, 1U);
+    __sync_fetch_and_add(&g_rx_bytes, length);
     if (g_rx_handler) g_rx_handler((const uint8_t *)frame, length);
-    else g_rx_dropped++;
+    else __sync_fetch_and_add(&g_rx_dropped, 1U);
+}
+
+void netdev_get_counters(bk_net_counters_t *out) {
+    if (!out) return;
+    out->rx_bytes=__sync_fetch_and_add(&g_rx_bytes,0U);
+    out->tx_bytes=__sync_fetch_and_add(&g_tx_bytes,0U);
+    out->tx_failed=__sync_fetch_and_add(&g_tx_failed,0U);
+    out->rx_dropped=__sync_fetch_and_add(&g_rx_dropped,0U);
+    out->link_known=g_device && g_device->link_up ? 1U : 0U;
 }
 
 void netdev_set_rx_handler(net_rx_handler_t handler) { g_rx_handler = handler; }
@@ -230,7 +264,11 @@ void network_get_info(net_info_t *info) {
 
 static void network_autoconfigure_task(void *argument UNUSED) {
     net_info_t info;
-    if (admin_network_restore() || network_dhcp(10000U)) {
+    bool enabled;
+    bool restored = admin_network_restore(&enabled);
+    if (!enabled) {
+        kprintf("[NET] Configuracion automatica desactivada\n");
+    } else if (restored || network_dhcp(10000U)) {
         network_get_info(&info);
         kprintf("[NET] Configuracion IPv4=%u.%u.%u.%u gateway=%u.%u.%u.%u DNS=%u.%u.%u.%u\n",
                 info.address[0], info.address[1], info.address[2], info.address[3],

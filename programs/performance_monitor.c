@@ -1,10 +1,14 @@
 #include "system_tools_common.h"
 
-#define PERF_APP_MIN_API 37U
+/* Existing legacy export: hardware bpp alone does not identify a reduced
+ * output palette selected for the desktop. */
+extern uint8_t gui_display_color_depth(void);
+
+#define PERF_APP_MIN_API 41U
 #define PERF_HISTORY 60U
 #define PERF_MAX_PROCESSES 32U
 #define PERF_TOP_PROCESSES 5U
-#define PERF_REPORT_CAPACITY 16384U
+#define PERF_REPORT_CAPACITY (512U * 1024U)
 #define PERF_SAMPLE_MS 2000U
 
 #define PERF_COLOR_CPU     0x00008030U
@@ -60,6 +64,18 @@ typedef struct {
 
     bk_perf_snapshot_t snapshot;
     bk_perf_benchmark_t benchmark;
+    union {
+        bk_perf_benchmark_detail_t detailed;
+        bk_perf_benchmark_extended_t extended;
+    };
+    bk_perf_snapshot_t gui_probe;
+    uint32_t benchmark_page, probe_elapsed_ms, probe_requests, probe_request_max_ms;
+    volatile uint32_t probe_paints, probe_last_ms, probe_intervals;
+    volatile uint32_t probe_max_gap_ms;
+    volatile uint32_t probe_draw_count, probe_draw_total_ms, probe_draw_max_ms;
+    uint32_t probe_gaps_ms[128];
+    volatile bool probing;
+    bool have_detailed, have_gui_probe;
     bool have_snapshot;
     bool have_benchmark;
     volatile bool closing;
@@ -453,7 +469,7 @@ static void perf_draw_header(perf_state_t *state, bk_gui_surface_t *surface,
     uint32_t ram = 0U;
     uint32_t video = 0U;
     uint32_t io = 0U;
-    const char *labels[5] = {"CPU", "RAM", "FPS", "Video", "Puntuacion"};
+    const char *labels[5] = {"CPU", "RAM", "FPS", "Video", "Indice v1"};
     uint32_t colors[5] = {PERF_COLOR_CPU, PERF_COLOR_COMPOSE,
                           PERF_COLOR_VIDEO, PERF_COLOR_VIDEO,
                           PERF_COLOR_OK};
@@ -472,6 +488,11 @@ static void perf_draw_header(perf_state_t *state, bk_gui_surface_t *surface,
         values[4] = state->have_benchmark ? state->benchmark.total_score : 0U;
     }
 
+    if (state->have_gui_probe) {
+        labels[4] = "GUI animada";
+        values[4] = perf_percent(state->gui_probe.gui_fps, state->detailed.target_fps);
+        if (values[4] < 75U) colors[4] = PERF_COLOR_WARN;
+    }
     for (uint32_t i = 0U; i < 5U; i++) {
         bk_gui_rect_t card = {rect.x + (int)i * card_w, rect.y,
                               i == 4U ? rect.w - (int)i * card_w - 3
@@ -483,6 +504,9 @@ static void perf_draw_header(perf_state_t *state, bk_gui_surface_t *surface,
         } else if (i == 2U) {
             perf_append_u32(text, sizeof(text),
                             state->have_snapshot ? state->snapshot.gui_fps : 0U);
+            st_append(text, sizeof(text), " fps");
+        } else if (state->have_gui_probe) {
+            perf_append_u32(text, sizeof(text), state->gui_probe.gui_fps);
             st_append(text, sizeof(text), " fps");
         } else if (state->have_benchmark) {
             perf_append_u32(text, sizeof(text), state->benchmark.total_score);
@@ -847,9 +871,71 @@ static void perf_draw_benchmark_row(bk_gui_surface_t *surface,
                              available ? ST_MUTED : ST_SHADOW, 0, false);
 }
 
+static const char *perf_case_status(uint32_t status) {
+    if (status == BK_BENCH_OK) return "OK";
+    if (status == BK_BENCH_FAILED) return "ERROR";
+    if (status == BK_BENCH_UNRESOLVED) return "RESOLUCION";
+    return "OMITIDA";
+}
+
+static void perf_draw_detailed(perf_state_t *state, bk_gui_surface_t *surface,
+                               bk_gui_rect_t rect) {
+    char line[160];
+    bk_perf_benchmark_detail_t *d = &state->detailed;
+    uint32_t rows = rect.h > 120 ? (rect.h - 100) / 32 : 1;
+    if (rows > 8) rows = 8;
+    if (!rows) rows = 1;
+    uint32_t pages = (d->case_count + rows - 1) / rows;
+    if (!pages) pages = 1;
+    uint32_t page = state->benchmark_page % pages;
+    st_draw_panel(surface, rect, ST_PANEL);
+    st_copy(line, sizeof(line), "Benchmark v2 | ");
+    perf_append_u32(line, sizeof(line), d->elapsed_ms / 1000);
+    st_append(line, sizeof(line), " s | "); st_append(line, sizeof(line), d->clock);
+    st_append(line, sizeof(line), " | objetivo "); perf_append_u32(line, sizeof(line), d->target_fps);
+    st_append(line, sizeof(line), " FPS");
+    bk_gui_surface_draw_text(surface, rect.x+10, rect.y+10, line, ST_BLUE, 0, false);
+    st_copy(line, sizeof(line), "GUI animada: ");
+    if (state->have_gui_probe) {
+        perf_append_u32(line, sizeof(line), state->gui_probe.gui_fps);
+        st_append(line, sizeof(line), " FPS | entre pinturas: ");
+        if (state->probe_intervals) {
+            perf_append_u32(line, sizeof(line), state->probe_max_gap_ms);
+            st_append(line, sizeof(line), " ms max");
+        } else st_append(line, sizeof(line), "sin pares de callbacks");
+    } else st_append(line, sizeof(line), "sin muestra valida");
+    bk_gui_surface_draw_text(surface, rect.x+10, rect.y+30, line, ST_TEXT, 0, false);
+    for (uint32_t row = 0; row < rows; ++row) {
+        uint32_t i = page*rows+row;
+        if (i >= d->case_count) break;
+        bk_bench_case_t *c = &d->cases[i];
+        int y = rect.y+58+(int)row*32;
+        bk_gui_surface_draw_text(surface, rect.x+10, y, c->name, ST_TEXT, 0, false);
+        st_copy(line, sizeof(line), perf_case_status(c->status));
+        if (c->samples) {
+            st_append(line, sizeof(line), " | med "); perf_append_u32(line,sizeof(line),c->median_us);
+            st_append(line,sizeof(line)," us | p95 "); perf_append_u32(line,sizeof(line),c->p95_us);
+            st_append(line,sizeof(line)," | max "); perf_append_u32(line,sizeof(line),c->max_us);
+            if (c->flags & BK_BENCH_FRAME) {
+                st_append(line,sizeof(line)," | >33ms "); perf_append_u32(line,sizeof(line),c->over_33ms);
+                st_append(line,sizeof(line),"/31");
+            }
+        }
+        bk_gui_surface_draw_text(surface,rect.x+18,y+14,line,
+            c->status==BK_BENCH_FAILED?ST_RED:ST_MUTED,0,false);
+    }
+    st_copy(line,sizeof(line),"Pagina "); perf_append_u32(line,sizeof(line),page+1);
+    st_append(line,sizeof(line),"/"); perf_append_u32(line,sizeof(line),pages);
+    st_append(line,sizeof(line)," - clic aqui: siguiente. Guardar TXT: detalle y muestras.");
+    bk_gui_surface_draw_text(surface,rect.x+10,rect.y+rect.h-24,line,ST_BLUE,0,false);
+}
+
 static void perf_draw_benchmark(perf_state_t *state,
                                 bk_gui_surface_t *surface,
                                 bk_gui_rect_t rect) {
+    if (state->have_detailed && !state->busy) {
+        perf_draw_detailed(state, surface, rect); return;
+    }
     char detail[48];
     char title[96];
     int y = rect.y + 10;
@@ -859,9 +945,9 @@ static void perf_draw_benchmark(perf_state_t *state,
     if (state->busy) {
         st_copy(title, sizeof(title), "Ejecutando la prueba completa...");
     } else if (state->have_benchmark) {
-        st_append(title, sizeof(title), "Resultado: ");
+        st_append(title, sizeof(title), "Indice sintetico: ");
         perf_append_u32(title, sizeof(title), b->total_score);
-        st_append(title, sizeof(title), "/100 - ");
+        st_append(title, sizeof(title), "/100 (no mide fluidez) ");
         st_append(title, sizeof(title), b->grade);
         st_append(title, sizeof(title), " | Cuello: ");
         st_append(title, sizeof(title), b->bottleneck);
@@ -940,8 +1026,22 @@ static void perf_paint(bk_gui_window_t *window UNUSED,
     perf_state_t *state = (perf_state_t *)context;
     perf_layout_t layout;
     bk_gui_rect_t content = {0, 0, 0, 0};
-    if (!state || state->closing || !surface ||
-        !bk_gui_window_content_rect(state->window, &content)) return;
+    if (!state || state->closing || !surface) return;
+    bool timed_paint = state->probing;
+    uint32_t paint_start = timed_paint ? bk_sys_uptime_ms() : 0U;
+    if (!bk_gui_window_content_rect(state->window, &content)) return;
+    if (state->probing) {
+        uint32_t now = bk_sys_uptime_ms();
+        if (state->probe_paints) {
+            uint32_t gap = now - state->probe_last_ms;
+            uint32_t at = state->probe_intervals;
+            if (at < 128) state->probe_gaps_ms[at] = gap;
+            state->probe_intervals = at + 1;
+            if (gap > state->probe_max_gap_ms) state->probe_max_gap_ms = gap;
+        }
+        state->probe_last_ms = now;
+        state->probe_paints++;
+    }
     perf_layout_build(state, &layout);
     bk_gui_surface_fill_rect(surface, content, ST_FACE);
     perf_draw_header(state, surface, layout.header);
@@ -954,12 +1054,23 @@ static void perf_paint(bk_gui_window_t *window UNUSED,
         perf_draw_irq_io(state, surface, layout.body);
     else
         perf_draw_benchmark(state, surface, layout.body);
+    if (state->probing) {
+        int offset = (int)(state->probe_paints % 20U) * 12;
+        bk_gui_surface_fill_rect(surface,
+            (bk_gui_rect_t){layout.body.x+12+offset,layout.body.y+8,10,6},ST_BLUE);
+    }
     bk_gui_surface_draw_text(surface, layout.status.x, layout.status.y + 3,
                              state->status,
                              state->busy ? ST_BLUE : ST_MUTED, 0, false);
     bk_gui_surface_draw_text(surface, layout.controls.x + layout.controls.w - 322,
                              layout.controls.y + 8,
                              "TXT:", ST_TEXT, 0, false);
+    if (timed_paint && state->probing) {
+        uint32_t elapsed = bk_sys_uptime_ms() - paint_start;
+        state->probe_draw_count++;
+        state->probe_draw_total_ms += elapsed;
+        if (elapsed > state->probe_draw_max_ms) state->probe_draw_max_ms = elapsed;
+    }
 }
 
 static bool perf_event(bk_gui_window_t *window UNUSED,
@@ -968,6 +1079,11 @@ static bool perf_event(bk_gui_window_t *window UNUSED,
     perf_layout_t layout;
     if (!state || state->closing || !event || event->type != BK_GUI_EVENT_MOUSE_UP) return false;
     perf_layout_build(state, &layout);
+    if (state->tab == PERF_TAB_BENCHMARK && state->have_detailed &&
+        st_rect_contains(layout.body, event->x, event->y)) {
+        state->benchmark_page++;
+        bk_gui_window_invalidate(state->window); return true;
+    }
     for (uint32_t i = 0U; i < PERF_TAB_COUNT; i++) {
         if (st_rect_contains(layout.tab[i], event->x, event->y)) {
             state->tab = (perf_tab_t)i;
@@ -1010,15 +1126,130 @@ static void perf_report_append_line(char *report, uint32_t capacity,
     st_append(report, capacity, "\r\n");
 }
 
+static void perf_report_detailed(perf_state_t *state, char *report, uint32_t capacity) {
+    if (!state->have_detailed) return;
+    const bk_perf_benchmark_detail_t *d = &state->detailed;
+    st_append(report, capacity, "\r\n[BENCHMARK V2 - MEDICIONES]\r\n");
+    st_append(report, capacity, "Comparar solo igual version, modo grafico y carga. Cierre otras apps.\r\n"
+        "31 muestras; 2 calentamientos por carga (excepto despertar); percentil por rango cercano.\r\n"
+        "p99 con 31 muestras equivale al maximo: no estima eventos muy raros.\r\n"
+        "RAM inspirada en variar conjuntos de trabajo de STREAM; no es una ejecucion STREAM.\r\n"
+        "Presentacion incluye relleno, flush y espera fence: excluye compositor, input y scanout fisico.\r\n"
+        "FPS GUI son cuadros del compositor; no frecuencia del monitor. No mide latencia humana de input.\r\n"
+        "I/O de bloques solo lectura, sin vaciar caches. No mide escritura, sincronizacion ni arranque frio.\r\n"
+        "Mediana/p95/p99/min/max en us por operacion; raw_us son duraciones del lote completo.\r\n"
+        "flags: 1=cuadro, 2=lote, 4=respaldo PIT de baja resolucion.\r\n"
+        "Lotes promedian operaciones: no son latencias individuales ni colas de cada operacion.\r\n"
+        "Para despertar, raw_us y estadisticas representan tardanza sobre el tick solicitado.\r\n"
+        "TSC calibrado con PIT puede variar con energia; PIT de respaldo limita precision.\r\n"
+        "Indice v1 es historico/sintetico: 98/100 no demuestra fluidez.\r\n");
+    st_append(report,capacity,"Reloj: "); st_append(report,capacity,d->clock);
+    st_append(report,capacity,"\r\nDriver: "); st_append(report,capacity,d->driver);
+    st_append(report,capacity,"\r\nVolumen raiz: "); st_append(report,capacity,d->root_device);
+    st_append(report,capacity,"\r\n");
+#define FIELD(label, value) perf_report_append_line(report,capacity,(label),(value),NULL)
+    FIELD("Version: ",d->version); FIELD("Duracion ms: ",d->elapsed_ms);
+    FIELD("PIT Hz: ",d->timer_hz); FIELD("Resolucion nominal us (no exactitud): ",d->clock_resolution_us);
+    FIELD("TSC MHz estimados: ",d->tsc_mhz); FIELD("Objetivo GUI FPS: ",d->target_fps);
+    FIELD("Ancho: ",d->width); FIELD("Alto: ",d->height); FIELD("Bpp: ",d->bpp);
+    FIELD("Profundidad GUI al exportar: ",gui_display_color_depth());
+    FIELD("GFX capabilities: ",d->gfx_caps); FIELD("RAM libre al inicio bytes: ",d->ram_free_bytes);
+    for (uint32_t i=0;i<d->case_count;++i) {
+        const bk_bench_case_t *c=&d->cases[i];
+        st_append(report,capacity,"\r\nCaso: "); st_append(report,capacity,c->name);
+        st_append(report,capacity,"\r\nEstado: "); st_append(report,capacity,perf_case_status(c->status));
+        st_append(report,capacity,"\r\nNota: "); st_append(report,capacity,c->note); st_append(report,capacity,"\r\n");
+        if (!c->samples && !c->errors) st_append(report,capacity,"Sin medicion: recurso/GUI/memoria no disponible.\r\n");
+        FIELD("flags: ",c->flags); FIELD("bytes/operacion: ",c->work_bytes);
+        FIELD("operaciones/lote: ",c->operations); FIELD("calentamientos: ",c->warmups);
+        FIELD("muestras: ",c->samples); FIELD("errores: ",c->errors);
+        FIELD("min_us: ",c->min_us); FIELD("mediana_us: ",c->median_us);
+        FIELD("p95_us: ",c->p95_us); FIELD("p99_us: ",c->p99_us);
+        FIELD("max_us: ",c->max_us); FIELD("promedio_us: ",c->average_us);
+        FIELD("KiB/s utiles: ",c->kib_s);
+        if (c->flags&BK_BENCH_FRAME) {
+            FIELD("cuadros >16.667ms: ",c->over_16ms); FIELD("cuadros >33.333ms: ",c->over_33ms);
+            if (c->p95_us && c->status==BK_BENCH_OK) FIELD("Techo FPS a p95 (solo esta carga): ",1000000U/c->p95_us);
+        }
+        st_append(report,capacity,"raw_us: ");
+        for (uint32_t j=0;j<c->samples;++j) {
+            if(j) st_append(report,capacity,",");
+            perf_append_u32(report,capacity,c->raw_us[j]);
+        }
+        st_append(report,capacity,"\r\n");
+    }
+    if (state->extended.trace_version == BK_BENCH_TRACE_VERSION) {
+        const bk_perf_benchmark_extended_t *e = &state->extended;
+        static const char *phases[BK_BENCH_TRACE_PHASES] = {
+            "RAM_relleno", "present_total", "flush_fence", "RAM_VRAM_16_32",
+            "ATI_lock", "ATI_FIFO", "ATI_idle", "ATI_cache", "BitBlt_envio",
+            "retrace", "block_total", "block_lock"
+        };
+        st_append(report,capacity,"\r\n[TRAZA POR MUESTRA V1]\r\n"
+            "Instrumentada: comparar con otra ejecucion instrumentada. Casos/muestras desde cero.\r\n"
+            "Fases inclusivas, NO sumarlas. us=TSC calibrado, raw_us=reloj principal.\r\n"
+            "Con TSC MHz=0 los tiempos de fase no estan disponibles.\r\n"
+            "BitBlt_envio mide comandos CPU, NO ejecucion GPU; idle/flush incluyen terminacion.\r\n"
+            "RAM_VRAM_16_32 incluye conversion RGB565; excluye indexado. Ausencia no demuestra coste cero.\r\n"
+            "RAM_relleno es la preparacion del benchmark, no composicion de ventanas.\r\n");
+        FIELD("TSC MHz traza: ",e->trace_tsc_mhz);
+        FIELD("Framebuffer fisico: ",e->framebuffer);
+        FIELD("Pitch scanout bytes: ",e->scanout_pitch);
+        FIELD("Pitch RAM bytes: ",e->ram_pitch);
+        FIELD("Registros descartados: ",e->trace_dropped);
+        st_append(report,capacity,"caso,muestra,LBA,sectores,fase,llamadas,us,unidades,polls,timeouts\r\n");
+        for (uint32_t i=0;i<e->trace_count && i<BK_BENCH_TRACE_RECORDS;++i) {
+            const bk_bench_trace_record_t *r=&e->trace[i];
+            for(uint32_t j=0;j<BK_BENCH_TRACE_PHASES;++j) {
+                const bk_bench_phase_t *p=&r->phase[j];
+                if (!p->calls && !p->units && !p->polls && !p->timeouts) continue;
+#define CSV(value) do { perf_append_u32(report,capacity,(value)); st_append(report,capacity,","); } while(0)
+                CSV(r->case_index); CSV(r->sample_index); CSV(r->lba); CSV(r->sectors);
+                st_append(report,capacity,phases[j]); st_append(report,capacity,",");
+                CSV(p->calls); CSV(p->us); CSV(p->units); CSV(p->polls);
+                perf_append_u32(report,capacity,p->timeouts); st_append(report,capacity,"\r\n");
+#undef CSV
+            }
+        }
+    }
+    st_append(report,capacity,"\r\n[GUI ANIMADA - MONITOR INVALIDADO CADA 20ms]\r\n");
+    st_append(report,capacity,state->have_gui_probe?"Estado: OK\r\n":"Estado: SIN MUESTRA VALIDA\r\n");
+    FIELD("Ventana temporal ms: ",state->probe_elapsed_ms); FIELD("Solicitudes: ",state->probe_requests);
+    FIELD("Callbacks de pintura: ",state->probe_paints);
+    FIELD("Pinturas cliente completadas: ",state->probe_draw_count);
+    if (state->probe_draw_count) {
+        FIELD("Pintura cliente promedio ms: ",state->probe_draw_total_ms/state->probe_draw_count);
+        FIELD("Pintura cliente max ms: ",state->probe_draw_max_ms);
+    }
+    st_append(report,capacity,"Pintura cliente: tiempo de pared, incluye esperas/preempcion; resolucion PIT, excluye callbacks incompletos.\r\n");
+    FIELD("Mayor espera al solicitar repintado ms (bloqueos incluidos): ",state->probe_request_max_ms);
+    if (state->probe_intervals) FIELD("Pausa maxima callbacks ms: ",state->probe_max_gap_ms);
+    else st_append(report,capacity,"Pausa entre callbacks: sin pares de muestras; no se puede estimar.\r\n");
+    FIELD("GUI frames: ",state->gui_probe.gui_frames); FIELD("GUI FPS: ",state->gui_probe.gui_fps);
+    FIELD("Frame promedio us: ",state->gui_probe.frame_average_us); FIELD("Frame max us: ",state->gui_probe.frame_max_us);
+    FIELD("Composicion promedio us: ",state->gui_probe.compose_average_us); FIELD("Composicion max us: ",state->gui_probe.compose_max_us);
+    FIELD("Presentacion promedio us: ",state->gui_probe.present_average_us); FIELD("Presentacion max us: ",state->gui_probe.present_max_us);
+    FIELD("Repintados completos: ",state->gui_probe.gui_full_frames); FIELD("Area sucia porcentaje: ",state->gui_probe.gui_dirty_percent);
+    st_append(report,capacity,"Intervalos callbacks ms (resolucion PIT, max 128): ");
+    for(uint32_t i=0;i<state->probe_intervals && i<128;++i) {
+        if(i) st_append(report,capacity,",");
+        perf_append_u32(report,capacity,state->probe_gaps_ms[i]);
+    }
+    st_append(report,capacity,"\r\n[FIN BENCHMARK V2]\r\n");
+#undef FIELD
+}
+
 static void perf_build_report(perf_state_t *state, char *report,
                               uint32_t capacity) {
-    char line[192];
+    const bk_perf_snapshot_t *snapshot = state->have_gui_probe
+        ? &state->gui_probe : &state->snapshot;
+    char line[512];
     bk_datetime_t now;
     uint32_t dominant_count;
-    uint32_t dominant_irq = perf_dominant_irq(&state->snapshot,
+    uint32_t dominant_irq = perf_dominant_irq(snapshot,
                                                &dominant_count);
     st_copy(report, capacity,
-        "BlesKernOS 0.8 - Informe de rendimiento\r\n"
+        "BlesKernOS 0.10 - Informe de rendimiento\r\n"
         "=========================================\r\n");
     if (bk_time_datetime(&now)) {
         line[0] = '\0';
@@ -1038,7 +1269,7 @@ static void perf_build_report(perf_state_t *state, char *report,
         st_append(report, capacity, line);
     }
     line[0] = '\0';
-    st_append(line, sizeof(line), "Diagnostico: ");
+    st_append(line, sizeof(line), "Diagnostico continuo actual (fuera del benchmark): ");
     st_append(line, sizeof(line), state->diagnosis_title);
     st_append(line, sizeof(line), "\r\nDetalle: ");
     st_append(line, sizeof(line), state->diagnosis_detail);
@@ -1046,69 +1277,69 @@ static void perf_build_report(perf_state_t *state, char *report,
     st_append(report, capacity, line);
 
     st_append(report, capacity,
-        (state->snapshot.gfx_capabilities & BK_GFX_CAP_BITBLT_COPY_HW)
+        (snapshot->gfx_capabilities & BK_GFX_CAP_BITBLT_COPY_HW)
             ? "2D: BitBlt hardware disponible\r\n"
             : "2D: copia por CPU (sin BitBlt hardware)\r\n");
     st_append(report, capacity,
-        (state->snapshot.gfx_capabilities & BK_GFX_CAP_PRESENT_VRAM_BLIT)
+        (snapshot->gfx_capabilities & BK_GFX_CAP_PRESENT_VRAM_BLIT)
             ? "Presentacion: BitBlt VRAM disponible; subida desde RAM por CPU\r\n"
             : "Presentacion: copia de RAM al framebuffer por CPU\r\n");
 
-    st_append(report, capacity, "[SISTEMA]\r\n");
+    st_append(report, capacity, state->have_gui_probe ? "[SISTEMA - INTERVALO GUI ANIMADA]\r\n" : "[SISTEMA - MUESTREO CONTINUO]\r\n");
     perf_report_append_line(report, capacity, "CPU ocupada: ",
-                            state->snapshot.cpu_percent, "%");
+                            snapshot->cpu_percent, "%");
     perf_report_append_line(report, capacity, "TSC estimado: ",
-                            state->snapshot.tsc_mhz, " MHz");
+                            snapshot->tsc_mhz, " MHz");
     perf_report_append_line(report, capacity, "RAM total: ",
-                            state->snapshot.memory_total_bytes /
+                            snapshot->memory_total_bytes /
                             (1024U * 1024U), " MB");
     perf_report_append_line(report, capacity, "RAM usada: ",
-                            state->snapshot.memory_used_bytes /
+                            snapshot->memory_used_bytes /
                             (1024U * 1024U), " MB");
     line[0] = '\0';
     st_append(line, sizeof(line), "Grafica: ");
-    st_append(line, sizeof(line), state->snapshot.gfx_driver);
+    st_append(line, sizeof(line), snapshot->gfx_driver);
     st_append(line, sizeof(line), " ");
-    perf_append_u32(line, sizeof(line), state->snapshot.gfx_width);
+    perf_append_u32(line, sizeof(line), snapshot->gfx_width);
     st_append(line, sizeof(line), "x");
-    perf_append_u32(line, sizeof(line), state->snapshot.gfx_height);
+    perf_append_u32(line, sizeof(line), snapshot->gfx_height);
     st_append(line, sizeof(line), "x");
-    perf_append_u32(line, sizeof(line), state->snapshot.gfx_bpp);
+    perf_append_u32(line, sizeof(line), snapshot->gfx_bpp);
     st_append(line, sizeof(line), " caps=0x");
-    perf_append_u32(line, sizeof(line), state->snapshot.gfx_capabilities);
+    perf_append_u32(line, sizeof(line), snapshot->gfx_capabilities);
     st_append(line, sizeof(line), "\r\n\r\n");
     st_append(report, capacity, line);
 
     st_append(report, capacity, "[GUI Y VIDEO]\r\n");
     perf_report_append_line(report, capacity, "FPS: ",
-                            state->snapshot.gui_fps, NULL);
+                            snapshot->gui_fps, NULL);
     perf_report_append_line(report, capacity, "Frames: ",
-                            state->snapshot.gui_frames, NULL);
+                            snapshot->gui_frames, NULL);
     perf_report_append_line(report, capacity, "Frames completos: ",
-                            state->snapshot.gui_full_frames, NULL);
+                            snapshot->gui_full_frames, NULL);
     perf_report_append_line(report, capacity, "Dirty pixels: ",
-                            state->snapshot.gui_dirty_percent, "%");
+                            snapshot->gui_dirty_percent, "%");
     perf_report_append_line(report, capacity, "Compositor: ",
-                            state->snapshot.compose_share_percent, "% tiempo");
+                            snapshot->compose_share_percent, "% tiempo");
     perf_report_append_line(report, capacity, "Presentacion: ",
-                            state->snapshot.present_share_percent, "% tiempo");
+                            snapshot->present_share_percent, "% tiempo");
     perf_report_append_line(report, capacity, "GPU: ",
-                            state->snapshot.gpu_share_percent, "% tiempo");
+                            snapshot->gpu_share_percent, "% tiempo");
     perf_report_append_line(report, capacity, "Present max: ",
-                            state->snapshot.present_max_us, " us");
+                            snapshot->present_max_us, " us");
     st_append(report, capacity, "\r\n[SCHEDULER]\r\n");
     perf_report_append_line(report, capacity, "Ticks: ",
-                            state->snapshot.scheduler_ticks, NULL);
+                            snapshot->scheduler_ticks, NULL);
     perf_report_append_line(report, capacity, "Cambios de tarea: ",
-                            state->snapshot.scheduler_switches, NULL);
+                            snapshot->scheduler_switches, NULL);
     perf_report_append_line(report, capacity, "Quantum corto: ",
-                            state->snapshot.scheduler_fast_quantum, NULL);
+                            snapshot->scheduler_fast_quantum, NULL);
     perf_report_append_line(report, capacity, "Preempcion bloqueada: ",
-                            state->snapshot.scheduler_preempt_blocked, NULL);
+                            snapshot->scheduler_preempt_blocked, NULL);
     perf_report_append_line(report, capacity, "x87/FPU: ",
-                            state->snapshot.fpu_share_percent, "% tiempo");
+                            snapshot->fpu_share_percent, "% tiempo");
 
-    st_append(report, capacity, "\r\n[PROCESOS]\r\n");
+    st_append(report, capacity, "\r\n[PROCESOS - MUESTREO CONTINUO]\r\n");
     for (uint32_t i = 0U; i < state->top_count; i++) {
         line[0] = '\0';
         st_append(line, sizeof(line), state->top[i].name);
@@ -1138,14 +1369,14 @@ static void perf_build_report(perf_state_t *state, char *report,
         st_append(line, sizeof(line), "IRQ");
         perf_append_u32(line, sizeof(line), irq);
         st_append(line, sizeof(line), "=");
-        perf_append_u32(line, sizeof(line), state->snapshot.irq[irq]);
+        perf_append_u32(line, sizeof(line), snapshot->irq[irq]);
         st_append(line, sizeof(line), (irq == 7U || irq == 15U) ? "\r\n" : "  ");
         st_append(report, capacity, line);
     }
 
     st_append(report, capacity, "\r\n[E/S]\r\n");
     for (uint32_t type = 0U; type < BK_PERF_IO_TYPE_COUNT; type++) {
-        const bk_perf_io_snapshot_t *io = &state->snapshot.io[type];
+        const bk_perf_io_snapshot_t *io = &snapshot->io[type];
         line[0] = '\0';
         st_append(line, sizeof(line), perf_io_name(type));
         st_append(line, sizeof(line), ": R calls=");
@@ -1170,11 +1401,11 @@ static void perf_build_report(perf_state_t *state, char *report,
 
     if (state->have_benchmark) {
         const bk_perf_benchmark_t *b = &state->benchmark;
-        st_append(report, capacity, "\r\n[PRUEBA COMPLETA]\r\n");
+        st_append(report, capacity, "\r\n[INDICE V1 HISTORICO - NO MIDE FLUIDEZ]\r\n");
         perf_report_append_line(report, capacity, "Total: ",
                                 b->total_score, "/100");
         line[0] = '\0';
-        st_append(line, sizeof(line), "Calificacion: ");
+        st_append(line, sizeof(line), "Calificacion sintetica: ");
         st_append(line, sizeof(line), b->grade);
         st_append(line, sizeof(line), "\r\nCuello: ");
         st_append(line, sizeof(line), b->bottleneck);
@@ -1203,6 +1434,7 @@ static void perf_build_report(perf_state_t *state, char *report,
         perf_report_append_line(report, capacity, "Timer max tarde us: ",
                                 b->timer_max_late_us, NULL);
     }
+    perf_report_detailed(state, report, capacity);
 }
 
 static void perf_reset_measurements(perf_state_t *state) {
@@ -1220,6 +1452,8 @@ static void perf_reset_measurements(perf_state_t *state) {
     state->history_count = 0U;
     state->have_snapshot = false;
     state->have_benchmark = false;
+    state->have_detailed = state->have_gui_probe = false;
+    state->benchmark_page = 0;
     bk_perf_set_enabled(true);
     bk_perf_reset();
     state->last_sample_ms = 0U;
@@ -1256,10 +1490,43 @@ static void perf_run_benchmark(perf_state_t *state) {
     bk_gui_window_invalidate(state->window);
     bk_sys_sleep_ms(50U);
     st_zero(&state->benchmark, sizeof(state->benchmark));
+    state->have_detailed = state->have_gui_probe = false;
+    state->benchmark_page = 0;
     if (bk_perf_benchmark(&state->benchmark) == 0) {
         state->have_benchmark = true;
+        state->have_detailed = bk_perf_benchmark_detailed(&state->detailed, sizeof(state->extended)) == 0;
+        /* Older kernels accept only the frozen v2 size. */
+        if (!state->have_detailed)
+            state->have_detailed = bk_perf_benchmark_detailed(&state->detailed, sizeof(state->detailed)) == 0;
+        if (state->have_detailed && !state->closing) {
+            /* Let presentation of the isolated tests settle before resetting
+             * the live GUI interval; do not count that transition as a stall. */
+            bk_gui_window_invalidate(state->window);
+            bk_sys_sleep_ms(250U);
+            bk_perf_set_enabled(true);
+            bk_perf_reset();
+            state->probe_paints = state->probe_intervals = state->probe_max_gap_ms = 0;
+            state->probe_draw_count = state->probe_draw_total_ms = state->probe_draw_max_ms = 0;
+            state->probe_requests = state->probe_request_max_ms = 0;
+            state->probing = true;
+            uint32_t start = bk_sys_uptime_ms();
+            while (!state->closing) {
+                uint32_t elapsed = bk_sys_uptime_ms() - start;
+                if (elapsed >= 10000U || (elapsed >= 3000U && state->probe_intervals >= 8U)) break;
+                uint32_t request_start = bk_sys_uptime_ms();
+                bk_gui_window_invalidate(state->window);
+                uint32_t wait_ms = bk_sys_uptime_ms() - request_start;
+                if (wait_ms > state->probe_request_max_ms) state->probe_request_max_ms = wait_ms;
+                state->probe_requests++;
+                bk_sys_sleep_ms(20U);
+            }
+            state->probing = false;
+            state->probe_elapsed_ms = bk_sys_uptime_ms() - start;
+            state->have_gui_probe = bk_perf_snapshot(&state->gui_probe, true) &&
+                state->probe_paints >= 1 && state->gui_probe.gui_frames > 0;
+        }
         st_copy(state->status, sizeof(state->status),
-                "Prueba terminada. Puede guardar el informe TXT.");
+                state->have_detailed ? "Prueba v2 terminada. Clic en resultados para pasar pagina; guarde el TXT." : "Solo prueba antigua: fallo benchmark v2. Guarde el TXT para diagnosticar.");
     } else {
         state->have_benchmark = false;
         st_copy(state->status, sizeof(state->status),
@@ -1270,6 +1537,10 @@ static void perf_run_benchmark(perf_state_t *state) {
     bk_gui_widget_set_enabled(state->reset_button, true);
     bk_gui_widget_set_enabled(state->benchmark_button, true);
     bk_gui_widget_set_enabled(state->save_button, true);
+    if (state->have_gui_probe) {
+        state->snapshot = state->gui_probe;
+        state->have_snapshot = true;
+    }
     state->last_sample_ms = 0U;
     perf_analyze(state);
     bk_gui_window_invalidate(state->window);
@@ -1289,8 +1560,14 @@ static void perf_save_report(perf_state_t *state) {
     } else {
         st_copy(normalized, sizeof(normalized), path);
     }
-    if (!st_contains_ci(normalized, ".TXT"))
+    uint32_t length = st_length(normalized);
+    if (length < 4 || !st_contains_ci(normalized + length - 4, ".TXT")) {
+        if (length + 4 >= sizeof(normalized)) {
+            st_copy(state->status, sizeof(state->status), "Ruta demasiado larga para agregar .TXT.");
+            bk_gui_window_invalidate(state->window); return;
+        }
         st_append(normalized, sizeof(normalized), ".TXT");
+    }
     report = (char *)bk_sys_alloc(PERF_REPORT_CAPACITY);
     if (!report) {
         st_copy(state->status, sizeof(state->status),
@@ -1298,7 +1575,9 @@ static void perf_save_report(perf_state_t *state) {
         return;
     }
     perf_build_report(state, report, PERF_REPORT_CAPACITY);
-    if (bk_file_write_all(normalized, report, st_length(report))) {
+    if (st_length(report) >= PERF_REPORT_CAPACITY - 1U) {
+        st_copy(state->status, sizeof(state->status), "Informe demasiado grande; no se guardo un TXT truncado.");
+    } else if (bk_file_write_all(normalized, report, st_length(report)) && bk_file_sync()) {
         st_copy(state->status, sizeof(state->status), "Informe guardado en ");
         st_append(state->status, sizeof(state->status), normalized);
         bk_gui_widget_set_text(state->path_box, normalized);
@@ -1331,6 +1610,8 @@ void bleskernos_program_main(bk_gui_desktop_t *desktop) {
         bk_sys_free(state);
         return;
     }
+    /* This client draws exclusively through origin-aware SDK primitives. */
+    bk_gui_window_set_compact_content(state->window, true);
     g_perf_state = state;
     state->pause_button = bk_gui_create_button(desktop, state->window,
         (bk_gui_rect_t){0, 0, 80, 26}, "Pausar", perf_widget_callback);

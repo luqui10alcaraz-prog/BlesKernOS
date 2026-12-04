@@ -26,6 +26,7 @@
 #include "../../include/gfx.h"
 #include "../../include/gfx3d.h"
 #include "../../include/gfx3d_driver.h"
+#include "../../include/gfx3d_quad.h"
 #include "../../include/pci.h"
 #include "../../include/rage128_engine.h"
 #include "ati_rage128_cce_ucode.h"
@@ -38,7 +39,7 @@
 #define R1283D_PAGE_SIZE                4096U
 #define R1283D_MAX_PAGES                2048U
 #define R1283D_PAGE_WORDS               (R1283D_MAX_PAGES / 32U)
-#define R1283D_TOP_RESERVE              (64U * 1024U)
+#define R1283D_TOP_RESERVE              (BK_R128_TOP_GUARD_BYTES + BK_R128_OVERLAY_RESERVED_BYTES)
 #define R1283D_TIMEOUT                  3000000U
 #define R1283D_MAX_VERTICES             384U
 /* Rage128 encodings, shared with Mesa r128_state/r128_texstate. */
@@ -55,6 +56,9 @@
      GFX3D_CAP_DEPTH_FUNCS | GFX3D_CAP_BLEND_ADDITIVE | \
      GFX3D_CAP_TEXTURE_REGION_UPLOAD | GFX3D_CAP_ALPHA_TEST | \
      GFX3D_CAP_TEXTURE_DECAL | GFX3D_CAP_TEXTURE_MIPMAPS)
+#define R1283D_UI_CAPABILITIES (GFX3D_CAP_SCALE|GFX3D_CAP_TRANSFORM|\
+    GFX3D_CAP_WINDOW_SURFACES|GFX3D_CAP_GLYPH_ATLAS|GFX3D_CAP_SCANOUT_TARGET)
+static bool r1283d_ui_ready;
 #if R1283D_EXPERIMENTAL_Z16
 #define R1283D_CAPABILITIES \
     (R1283D_BASE_CAPABILITIES | GFX3D_CAP_DEPTH_BUFFER | \
@@ -629,6 +633,22 @@ static bool r1283d_create_surface(const gfx3d_surface_desc_t *desc,
         !desc->width || !desc->height) return false;
     bpp = r1283d_bpp(desc->format);
     if (!bpp) return false;
+    if(desc->flags&GFX3D_SURFACE_SCANOUT) {
+        const gfx_info_t *info=gfx_get_info();
+        if(!r1283d_ui_ready || !info || info->bpp!=32U || bpp!=4U ||
+           desc->width!=info->width || desc->height!=info->height ||
+           desc->flags!=(GFX3D_SURFACE_SCANOUT|GFX3D_SURFACE_RENDER_TARGET|GFX3D_SURFACE_WINDOW))return false;
+        for(uint32_t i=0;i<R1283D_MAX_SURFACES;i++)if(!g_r1283d.surfaces[i].used) {
+            r1283d_surface_t *s=&g_r1283d.surfaces[i];
+            uint8_t gen=++g_r1283d.generations[i];if(!gen)gen=++g_r1283d.generations[i];
+            kmemset(s,0,sizeof(*s));s->used=true;s->generation=gen;
+            s->width=desc->width;s->height=desc->height;s->format=desc->format;
+            s->flags=desc->flags;s->pitch=info->pitch;s->bytes_per_pixel=4U;
+            s->offset=info->framebuffer-g_r1283d.fb_bar;s->size=s->pitch*s->height;
+            *handle_out=r1283d_handle(i,gen);return true;
+        }
+        return false;
+    }
     pitch = ALIGN_UP((uint32_t)desc->width * bpp, 32U);
     size = pitch * (uint32_t)desc->height;
     if (size / pitch != desc->height) return false;
@@ -741,6 +761,7 @@ static bool r1283d_upload_surface_locked(gfx3d_surface_handle_t handle,
             (uint32_t)rect.x * 4U;
         kmemcpy((void *)dst, src, (uint32_t)rect.w * 4U);
     }
+    r128_vram_write_barrier();
     perfmon_scope_end(PERF_SCOPE_ATI_UPLOAD, started);
     perfmon_scope_note(PERF_SCOPE_ATI_UPLOAD, (uint32_t)rect.w * (uint32_t)rect.h * 4U, 0U, 0U);
     return true;
@@ -792,6 +813,7 @@ static bool r1283d_clear_surface_locked(gfx3d_surface_handle_t handle,
     } else {
         return false;
     }
+    r128_vram_write_barrier();
     perfmon_scope_end(PERF_SCOPE_ATI_CLEAR, started);
     perfmon_scope_note(PERF_SCOPE_ATI_CLEAR,
         surface->width * surface->height * surface->bytes_per_pixel, 0U, 0U);
@@ -912,6 +934,7 @@ static bool r1283d_depth_transfer(gfx3d_surface_handle_t handle,
                 kmemcpy(cpu_row, (const void *)gpu_row,
                         (uint32_t)rect.w * sizeof(uint16_t));
         }
+        if (upload) r128_vram_write_barrier();
         perf_scope_id_t scope = upload ? PERF_SCOPE_ATI_DEPTH_UP : PERF_SCOPE_ATI_DEPTH_DOWN;
         perfmon_scope_end(scope, started);
         perfmon_scope_note(scope, (uint32_t)rect.w * (uint32_t)rect.h * 2U, 0U, 0U);
@@ -978,6 +1001,7 @@ static void r1283d_clear_depth(r1283d_surface_t *target, float depth) {
         for (uint32_t x = 0; x < target->width / 2U; x++) pairs[x] = packed;
         if (target->width & 1U) row[target->width - 1U] = value;
     }
+    r128_vram_write_barrier();
     perfmon_scope_end(PERF_SCOPE_ATI_CLEAR, started);
     perfmon_scope_note(PERF_SCOPE_ATI_CLEAR, target->width * target->height * 2U, 0U, 0U);
 }
@@ -995,6 +1019,7 @@ static bool r1283d_begin_render(gfx3d_surface_handle_t target_handle,
         !(target->flags & GFX3D_SURFACE_RENDER_TARGET)) return false;
     if (flags & (GFX3D_DRAW_DEPTH_TEST | GFX3D_DRAW_DEPTH_WRITE |
                  GFX3D_DRAW_CLEAR_DEPTH)) {
+        if(target->flags&GFX3D_SURFACE_SCANOUT)return false;
 #if R1283D_EXPERIMENTAL_Z16
         if (!r1283d_ensure_depth(target)) return false;
 #else
@@ -1179,7 +1204,9 @@ static bool r1283d_program_state(r1283d_surface_t *target,
             ((uint32_t)(target->height - 1U) << 16) |
             (uint32_t)(target->width - 1U)) &&
         r1283d_emit_reg(R128_Z_OFFSET_C,
-            target->depth_page_count ? (target->depth_offset >> 5) : 0U) &&
+            /* Unlike packed DST_PITCH_OFFSET, Z_OFFSET is a byte address.
+             * Shifting it by five sends depth writes into the scanout. */
+            target->depth_page_count ? target->depth_offset : 0U) &&
         r1283d_emit_reg(R128_Z_PITCH_C,
             target->depth_page_count ?
                 ((target->depth_pitch / 2U) / 8U) : 0U) &&
@@ -1276,6 +1303,7 @@ static bool r1283d_draw_triangles(gfx3d_surface_handle_t target_handle,
     if (textured != (texture != GFX3D_SURFACE_INVALID) ||
         (textured && !r1283d_valid_texture(texture_surface))) return false;
     if (flags & (GFX3D_DRAW_DEPTH_TEST | GFX3D_DRAW_DEPTH_WRITE)) {
+        if(target->flags&GFX3D_SURFACE_SCANOUT)return false;
 #if R1283D_EXPERIMENTAL_Z16
         if (!r1283d_ensure_depth(target)) return false;
 #else
@@ -1359,6 +1387,8 @@ static bool r1283d_present_surface(gfx3d_surface_handle_t handle,
         rect.h = (int32_t)info->height - rect.y;
     if (rect.w <= 0 || rect.h <= 0) return false;
 
+    if(surface->flags&GFX3D_SURFACE_SCANOUT)
+        return r1283d_end_render(handle,fence_out);
     /* Preferred path: the 2D driver owns scanout and performs the copy inside
      * VRAM.  The coordinator waits for 3D before changing PM4. */
     if (r128_engine_present_vram32(surface->offset, surface->pitch,
@@ -1406,11 +1436,18 @@ static bool r1283d_composite_surface(gfx3d_surface_handle_t source,
                                      gfx3d_surface_handle_t destination,
                                      const gfx3d_composite_t *operation,
                                      uint32_t *fence_out) {
-    (void)source;
-    (void)destination;
-    (void)operation;
     if (fence_out) *fence_out = 0U;
-    return false;
+    r1283d_surface_t *src=r1283d_surface_from_handle(source);
+    r1283d_surface_t *dst=r1283d_surface_from_handle(destination);
+    gfx3d_vertex_t v[30];uint32_t count;
+    if(!src || !dst || src==dst || !r1283d_valid_texture(src) ||
+       !(dst->flags&GFX3D_SURFACE_RENDER_TARGET) ||
+       !gfx3d_ui_quad(operation,src->width,src->height,dst->width,dst->height,v,&count))return false;
+    if(!count)return true;
+    uint32_t flags=GFX3D_DRAW_TEXTURED|GFX3D_DRAW_BLEND;
+    if(operation->source_premultiplied)flags|=GFX3D_DRAW_PREMULTIPLIED;
+    if(operation->filter==GFX3D_FILTER_LINEAR)flags|=GFX3D_DRAW_LINEAR;
+    return r1283d_draw_triangles(destination,source,v,count,flags,fence_out);
 }
 
 static bool r1283d_wait_fence(uint32_t fence) {
@@ -1424,6 +1461,29 @@ static bool r1283d_wait_fence(uint32_t fence) {
     ok = r1283d_wait_for_cpu_vram();
     r1283d_engine_leave(acquired_here);
     return ok && fence <= g_r1283d.completed_fence;
+}
+
+static bool r1283d_ui_selftest(void) {
+    gfx3d_surface_desc_t td={8,8,GFX3D_FORMAT_ARGB8888,GFX3D_SURFACE_TEXTURE};
+    gfx3d_surface_desc_t rd={32,32,GFX3D_FORMAT_ARGB8888,GFX3D_SURFACE_RENDER_TARGET};
+    uint32_t t=0,d=0,white[64];
+    for(unsigned i=0;i<64;i++)white[i]=0xFFFFFFFFU;
+    bool ok=r1283d_create_surface(&td,&t) && r1283d_create_surface(&rd,&d) &&
+        r1283d_upload_surface(t,white,8,NULL) &&
+        r1283d_begin_render(d,0xFF112233U,1.0f,GFX3D_DRAW_CLEAR_COLOR);
+    gfx3d_composite_t op={{0,0,8,8},{2,0,4,0,2,4},{8,8,8,8},255,
+        GFX3D_FILTER_NEAREST,false,0xFFFF0000U};
+    ok=ok && r1283d_composite_surface(t,d,&op,NULL) && r1283d_end_render(d,NULL);
+    if(ok) {
+        r1283d_surface_t *s=r1283d_surface_from_handle(d);
+        volatile uint32_t *inside=(void *)(g_r1283d.vram+s->offset+12*s->pitch+12*4U);
+        volatile uint32_t *outside=(void *)(g_r1283d.vram+s->offset+12*s->pitch+7*4U);
+        ok=(*inside&0xFFFFFFU)==0xFF0000U && (*outside&0xFFFFFFU)==0x112233U;
+    }
+    if(d && !r1283d_destroy_surface(d))ok=false;
+    if(t && !r1283d_destroy_surface(t))ok=false;
+    kprintf("[R128:TEST] UI composite clip/modulation %s\n",ok?"PASS":"FAIL; UI stays CPU");
+    return ok;
 }
 
 static bool r1283d_internal_smoke_test(void) {
@@ -1493,6 +1553,59 @@ static bool r1283d_internal_smoke_test(void) {
     kprintf("[ATIR1283D:TRACE] selftest CCE+Z16+textura %s sample=0x%x\n",
             ok && changed ? "OK" : "FAIL", changed);
     return ok && changed;
+}
+
+/* A reversed-depth triangle alone can accidentally pass when Z_OFFSET points
+ * into zeroed scanout memory. Check both compare directions and read the
+ * actual Z16 allocation before publishing depth capabilities. */
+static bool r1283d_depth_selftest(void) {
+    gfx3d_surface_desc_t desc = {32U, 32U, GFX3D_FORMAT_ARGB8888,
+                                GFX3D_SURFACE_RENDER_TARGET};
+    gfx3d_surface_handle_t handle = GFX3D_SURFACE_INVALID;
+    gfx3d_vertex_t vertices[3] = {
+        {4, 4, 0.25f, 1, 0xFFFF0000U, 0, 0},
+        {28, 4, 0.25f, 1, 0xFFFF0000U, 0, 0},
+        {16, 28, 0.25f, 1, 0xFFFF0000U, 0, 0}
+    };
+    uint16_t depth[32U * 32U];
+    gfx_rect_t sample = {16, 12, 1, 1};
+    bool ok = false;
+    if (!r1283d_create_surface(&desc, &handle)) return false;
+    for (uint32_t reversed = 0U; reversed < 2U; reversed++) {
+        uint32_t flags = GFX3D_DRAW_DEPTH_TEST | GFX3D_DRAW_DEPTH_WRITE |
+            GFX3D_DRAW_DEPTH_FUNC(reversed ? GFX3D_DEPTH_GREATER : GFX3D_DEPTH_LESS);
+        for (uint32_t i = 0U; i < 3U; i++) {
+            vertices[i].z = reversed ? 0.75f : 0.25f;
+            vertices[i].color = 0xFFFF0000U;
+        }
+        if (!r1283d_begin_render(handle, 0xFF000000U, reversed ? 0.0f : 1.0f,
+                                 GFX3D_DRAW_CLEAR_COLOR | GFX3D_DRAW_CLEAR_DEPTH) ||
+            !r1283d_draw_triangles(handle, GFX3D_SURFACE_INVALID, vertices, 3U, flags, NULL))
+            goto done;
+        for (uint32_t i = 0U; i < 3U; i++) {
+            vertices[i].z = reversed ? 0.25f : 0.75f;
+            vertices[i].color = 0xFF00FF00U;
+        }
+        if (!r1283d_draw_triangles(handle, GFX3D_SURFACE_INVALID, vertices, 3U, flags, NULL) ||
+            !r1283d_end_render(handle, NULL) ||
+            !r1283d_depth_download(handle, depth, 32U, &sample)) goto done;
+        r1283d_surface_t *surface = r1283d_surface_from_handle(handle);
+        if (!surface) goto done;
+        uint32_t color = *(const volatile uint32_t *)(g_r1283d.vram + surface->offset +
+                                12U * surface->pitch + 16U * 4U);
+        uint32_t z = depth[12U * 32U + 16U];
+        uint32_t expected = reversed ? 49151U : 16384U;
+        if (color != 0xFFFF0000U || z + 2U < expected || z > expected + 2U) {
+            kprintf("[R128:TEST] Z16 %s FAIL color=0x%x z=%u expected=%u\n",
+                    reversed ? "GREATER" : "LESS", color, z, expected);
+            goto done;
+        }
+    }
+    ok = true;
+    kprintf("[R128:TEST] Z16 LESS/GREATER + allocated depth readback PASS\n");
+done:
+    (void)r1283d_destroy_surface(handle);
+    return ok;
 }
 
 /* Exercise the public semantics: interleaved clients, buffer rollover and
@@ -1572,7 +1685,7 @@ static bool r1283d_run_selftest(uint32_t *fence_out) {
     bool ok;
     if (fence_out) *fence_out = 0U;
     if (!g_r1283d.ready) return false;
-    ok = r1283d_internal_smoke_test() && r1283d_extended_selftest();
+    ok = r1283d_internal_smoke_test() && r1283d_depth_selftest() && r1283d_extended_selftest();
     if (ok && fence_out) *fence_out = g_r1283d.last_fence;
     return ok;
 }
@@ -1646,6 +1759,7 @@ static bool r1283d_prepare_for_mode(const gfx_info_t *info) {
     reserved_end = r128_engine_reserved_vram_end();
     if (reserved_end > visible_end)
         visible_end = ALIGN_UP(reserved_end, R1283D_PAGE_SIZE);
+    if (g_r1283d.vram_size <= R1283D_TOP_RESERVE) return false;
     limit = ALIGN_DOWN(g_r1283d.vram_size - R1283D_TOP_RESERVE,
                        R1283D_PAGE_SIZE);
     if (visible_end >= limit ||
@@ -1672,12 +1786,14 @@ static bool r1283d_prepare_for_mode(const gfx_info_t *info) {
     g_r1283d.ready = true;
     g_r1283d.disabled = false;
     g_r1283d.smoke_tested = true;
-    g_r1283d.smoke_ok = r1283d_internal_smoke_test() && r1283d_extended_selftest();
+    g_r1283d.smoke_ok = r1283d_internal_smoke_test() && r1283d_depth_selftest() && r1283d_extended_selftest();
     if (!g_r1283d.smoke_ok) {
         g_r1283d.ready = false;
         g_r1283d.disabled = true;
         return false;
     }
+    r1283d_ui_ready=r1283d_ui_selftest();
+    if(!g_r1283d.ready || g_r1283d.disabled)return false;
     kprintf("[ATIR1283D.DVR] CCE 192PIO activo, VRAM 3D=0x%x..0x%x "
             "(%u KiB), reserva2D=0x%x, modo=%ux%ux32\n",
             g_r1283d.arena_base, g_r1283d.arena_limit,
@@ -1715,7 +1831,7 @@ static bool r1283d_probe(gfx3d_info_t *info_out) {
         info_out->available = true;
         info_out->driver_name = "ati_rage128_3d";
         info_out->transport_name = "CCE PM4 192PIO + owner compartido";
-        info_out->capabilities = R1283D_CAPABILITIES;
+        info_out->capabilities = R1283D_CAPABILITIES|(r1283d_ui_ready?R1283D_UI_CAPABILITIES:0U);
         info_out->host_hw_version = 0x00000128U;
         info_out->guest_hw_version = 1U;
         info_out->transport_generation = 1U;
@@ -1729,7 +1845,7 @@ static bool ati_rage128_3d_driver_init(void) {
         sizeof(gfx3d_driver_ops_t),
         "ati_rage128_3d",
         240U,
-        R1283D_CAPABILITIES,
+        R1283D_CAPABILITIES|R1283D_UI_CAPABILITIES,
         r1283d_probe,
         r1283d_reset_driver,
         r1283d_create_surface,
@@ -1747,7 +1863,8 @@ static bool ati_rage128_3d_driver_init(void) {
         r1283d_upload_surface_region,
         r1283d_depth_upload,
         r1283d_depth_download,
-        r1283d_upload_mip
+        r1283d_upload_mip,
+        NULL,NULL,NULL,NULL
     };
     if (!gfx3d_register_driver(&ops)) return false;
     kprintf("[ATIR1283D.DVR] extension registrada; espera ATIR128 32bpp\n");

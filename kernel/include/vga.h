@@ -39,6 +39,8 @@ void vga_get_cursor(int *x, int *y);
 void vga_set_output_sink(vga_output_char_t output,
                          vga_output_clear_t clear,
                          void *context);
+/* Deliver child output only from the registered Terminal process. */
+void vga_console_output_drain(void);
 
 /* Entrada de la terminal grafica asociada al mismo console_route que el sink.
  * El frontend publica lineas aqui y SYS_READ(0, ...) las consume. */
@@ -53,6 +55,12 @@ uint32_t vga_com1_log_size(void);
 uint32_t vga_com1_log_dropped(void);
 char vga_com1_log_char_at(uint32_t index);
 bool vga_com1_log_save(const char *path);
+
+/* Optional bounded diagnostic capture. Saving stops capture and never
+ * overwrites an existing file. The frozen data remains available on error. */
+bool vga_trace_start(bool quiet_serial);
+void vga_trace_status(uint32_t *size, uint32_t *overwritten, bool *active);
+bool vga_trace_save(const char *path, uint32_t *size, uint32_t *overwritten);
 
 void kprintf(const char *fmt, ...);
 

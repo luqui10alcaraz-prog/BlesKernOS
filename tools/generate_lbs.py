@@ -17,6 +17,10 @@ functions=set(re.findall(r'\b(bk_\w+)\s*\(',header))
 functions-= {'bk_console_printf'} # variadic convenience belongs to the host
 # Public declarations from included DTO headers.
 functions.update(['bk_input_preference_get','bk_input_preference_set'])
+# Strong implementations in surface_raster.c keep these host trampolines as
+# compatibility fallbacks for shared/direct desktop surfaces.
+local_ngs = {'bk_gui_surface_' + name for name in
+             ('clear', 'fill_rect', 'draw_rect', 'draw_line', 'draw_polyline', 'draw_xrgb')}
 # Forwarding avoids parsing signatures and preserves hidden struct-return args.
 for module,prefixes in manifest.items():
  names=sorted(n for n in functions if any(n.startswith(p) for p in prefixes))
@@ -26,7 +30,8 @@ for module,prefixes in manifest.items():
  names=sorted(set(names)|set(legacy.get(module,[])))
  lines=['.text']
  for n in names:
-  lines += [f'.globl {n}',f'.type {n},@function',f'{n}:',
+  linkage = '.weak' if module == 'NGS' and n in local_ngs else '.globl'
+  lines += [f'{linkage} {n}',f'.type {n},@function',f'{n}:',
    '  call 1f','1: popl %eax','  addl $_GLOBAL_OFFSET_TABLE_+(.-1b), %eax',
    f'  movl __lbs_host_{n}@GOT(%eax), %eax','  jmp *%eax',f'.size {n},.-{n}']
  lines+=['.section .note.GNU-stack,"",@progbits']

@@ -12,7 +12,8 @@ import bfs4 as bfs
 from bfs4_journal import require_checkpoint
 
 class Editor:
-    def __init__(self,path):
+    def __init__(self,path,*,timestamp=None):
+        self.timestamp=timestamp
         self.fd=Path(path).open('r+b');self.base=bfs.BOOT_SECTORS*512
         try:require_checkpoint(self.fd)
         except Exception:
@@ -42,12 +43,14 @@ class Editor:
         return result
     def contents(self,path):
         v=self.inodes[self.find(path)];return b''.join(self.read(b,n*bfs.BLOCK) for b,n in self.extents(v))[:v[2]]
+    def now(self):
+        return int(time.time()) if self.timestamp is None else self.timestamp
     def update(self,path,data):
         name=Path(path).name;parent=self.find(str(Path(path).parent))
         try:i=self.find(path);v=self.inodes[i]
         except FileNotFoundError:
             i=next(i for i in range(2,self.super[11]) if not bfs.bit_get(self.imap,i))
-            v=[i,parent,0,bfs.MODE_FILE|0o755,0,*([int(time.time())]*3),1,0,*([0]*16),0,name.encode().ljust(128,b'\0'),0,0]
+            v=[i,parent,0,bfs.MODE_FILE|0o755,0,*([self.now()]*3),1,0,*([0]*16),0,name.encode().ljust(128,b'\0'),0,0]
             bfs.bit_set(self.imap,i)
         if v[3]&0o170000!=bfs.MODE_FILE:raise ValueError('only regular files can be updated: '+path)
         old=self.extents(v);blocks=(len(data)+bfs.BLOCK-1)//bfs.BLOCK
@@ -84,7 +87,7 @@ class Editor:
         position=0
         for b,n in extents:
             size=n*bfs.BLOCK;self.write(b,data[position:position+size].ljust(size,b'\0'));position+=size
-        v[2]=len(data);v[6]=v[7]=int(time.time());v[28]=0
+        v[2]=len(data);v[6]=v[7]=self.now();v[28]=0
         raw=bytearray(struct.pack(bfs.INODE_FORMAT,*v));struct.pack_into('<I',raw,248,bfs.crc(raw))
         self.table[i*256:(i+1)*256]=raw;self.inodes[i]=v
         print(path,len(data),'bytes; mode',oct(v[3]))
@@ -102,7 +105,7 @@ class Editor:
         name=path.name.encode()
         if not name or len(name)>127:raise ValueError('invalid BFS4 directory name')
         i=next(i for i in range(2,self.super[11]) if not bfs.bit_get(self.imap,i))
-        v=[i,parent,0,bfs.MODE_DIR|0o755,0,*([int(time.time())]*3),1,0,*([0]*16),0,name.ljust(128,b'\0'),0,0]
+        v=[i,parent,0,bfs.MODE_DIR|0o755,0,*([self.now()]*3),1,0,*([0]*16),0,name.ljust(128,b'\0'),0,0]
         bfs.bit_set(self.imap,i)
         raw=bytearray(struct.pack(bfs.INODE_FORMAT,*v))
         struct.pack_into('<I',raw,248,bfs.crc(raw))

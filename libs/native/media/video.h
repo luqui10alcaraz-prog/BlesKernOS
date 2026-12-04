@@ -163,6 +163,16 @@ uint16_t vv_native_block_color(const vv_video_t *video, uint32_t block_index);
  * frame is prepared or vv_close() is called. */
 const bk_gui_image_t *vv_frame_image(vv_video_t *video);
 
+/* Packed MPEG-1 YUY2 preparation. Visible dimensions are separate from
+ * storage dimensions; padding replicates edge pixels, never decoder padding.
+ * Caller owns the output buffer (must not alias decoder planes).
+ * With pot=true, storage is rounded to powers of two for Gen2 sampling. */
+typedef struct {
+    uint32_t width,height,storage_width,storage_height,pitch,bytes;
+} vv_yuy2_layout_t;
+bool vv_mpeg_yuy2_layout(const vv_video_t *video,bool pot,vv_yuy2_layout_t *out);
+bool vv_mpeg_pack_yuy2(const vv_video_t *video,bool pot,uint8_t *out,uint32_t capacity);
+
 /* Audio helper. AVI PCM and MPEG-1 Layer II are converted to unsigned
  * 8-bit mono for BlesKernOS. MPEG Layer II at 48 kHz is downsampled to
  * 24 kHz so it also works through the SB16 backend (44.1 kHz maximum). */

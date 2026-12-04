@@ -14,7 +14,7 @@ ROOT=Path(__file__).resolve().parents[1]
 CONTROLS={'CONTROL.BEX':'control_panel','APPEAR.CPL':'appearance','DISPLAY.CPL':'display',
  'SOUND.CPL':'sound','DATETIME.CPL':'datetime','MOUSE.CPL':'mouse','KEYBOARD.CPL':'keyboard',
  'SYSTEM.CPL':'system','DEVMGR.CPL':'device_manager','INTERNET.CPL':'internet',
- 'MODEM.CPL':'modem','LANGUAGE.CPL':'language','WINE.CPL':'wine'}
+ 'MODEM.CPL':'modem','LANGUAGE.CPL':'language','WINE.CPL':'wine','NETWORK.CPL':'network'}
 def main():
  p=argparse.ArgumentParser(description=__doc__)
  p.add_argument('--image',type=Path,default=ROOT/'build/bleskernos-ata-user.img')
@@ -34,6 +34,11 @@ def main():
   '/SYSTEM/PROGRAMS/PROCESSMANAGER.BEX':ROOT/'build/programs/processmanager.o',
   '/SYSTEM/DOCS/GUI-THEME.TXT':ROOT/'docs/platform/gui-theme.md',
   '/SYSTEM/SERVICES/VISION.BEX':ROOT/'build/system/services/vision.o',
+  '/SYSTEM/SERVICES/LAND.BEX':ROOT/'build/system/services/land.o',
+  '/SYSTEM/SERVICES/LANFILES.BEX':ROOT/'build/system/services/lanfiles.o',
+  '/SYSTEM/SERVICES/LANMOUNT.BEX':ROOT/'build/system/services/lanmount.o',
+  '/SYSTEM/DOCS/LAN.TXT':ROOT/'docs/LAN.md',
+  '/ICONS/NETWORK.BMP':ROOT/'assets/icons/NETWORK.BMP',
   '/SYSTEM/PROGRAMS/VIEWER.BEX':ROOT/'build/programs/viewer.o',
   '/SYSTEM/PROGRAMS/IMAGEVIEWER.BEX':ROOT/'build/programs/imageviewer.o',
   '/SYSTEM/SDK/INCLUDE/BLESKERNOS_THEME.H':ROOT/'sdk/include/bleskernos_theme.h',
@@ -44,6 +49,7 @@ def main():
   '/WINEGATE/BIN/wine-launch':ROOT/'build/wine/wine-launch',
   '/WINEGATE/BIN/wine-launch.ELF':ROOT/'build/wine/wine-launch',
   '/WINEGATE/BIN/wine-ready.exe':ROOT/'build/wine/wine-ready.exe',
+  '/WINEGATE/BIN/wine-link.exe':ROOT/'build/wine/wine-link.exe',
   '/WINEGATE/BIN/wine-tool.ELF':ROOT/'build/wine/wine-tool',
   '/SYSTEM/PROGRAMS/WINE.BEX':ROOT/'build/programs/wine.o'}
  for guest,source in [('SSLOGO','ss_logo'),('SSBALLS','ss_balls'),('SSPIPES','ss_pipes')]:
@@ -60,6 +66,7 @@ def main():
  files['/SYSTEM/DRIVERS/VIRTIOGPU.DVR']=ROOT/'build/system/drivers/VIRTIOGPU.DVR'
  files['/SYSTEM/DRIVERS/VMWARESVGA3D.DVR']=ROOT/'build/system/drivers/VMWARESVGA3D.DVR'
  files['/SYSTEM/DRIVERS/AC97.DVR']=ROOT/'build/system/drivers/AC97.DVR'
+ files['/SYSTEM/DRIVERS/NETSTACK.DVR']=ROOT/'build/system/drivers/NETSTACK.DVR'
  files.update({f'/SYSTEM/CONTROL/{n}':ROOT/f'build/system/control/{s}.o' for n,s in CONTROLS.items()})
  files['/WINEGATE/bin/XFBDEV']=ROOT/'ports/wine/package/wine-11.0-i386/rootfs/WINEGATE/bin/XFBDEV'
  runtime=ROOT/'ports/wine/package/wine-11.0-i386/rootfs'
@@ -86,6 +93,7 @@ def main():
  files['/SYSTEM/SDK/LIB/LIBLBSNT.A']=ROOT/'build/sdk/libblesk_lbs_native.a'
 
  files["/SYSTEM/PROGRAMS/NETWORK_STATUS.BEX"]=ROOT/"build/lbs/apps/programs/network_status.o"
+ files["/SYSTEM/PROGRAMS/NETWORK_NEIGHBORHOOD.BEX"]=ROOT/"build/programs/network_neighborhood.o"
  for name,source in [("LIBLBS.A","libblesk_lbs.a"),("LIBPOSIX.A","libblesk_posix.a"),("LIBBLESK.A","libblesk.a"),("LBSHOST.O","lbs_host.o")]:
   files["/SYSTEM/SDK/LIB/"+name]=ROOT/"build/sdk"/source
  for header in (ROOT/"sdk/include").glob("*.h"):
@@ -113,6 +121,10 @@ def main():
    editor.remove(legacy)
   for guest,source in files.items():
    editor.mkdir(str(Path(guest).parent));editor.update(guest,source.read_bytes())
+  try:associations=editor.contents('/ASSOC.INI')
+  except FileNotFoundError:associations=(ROOT/'config/desktop/Associations.INI').read_bytes()
+  if not any(line.upper().startswith(b'LAN=') for line in associations.splitlines()):
+   editor.update('/ASSOC.INI',associations.rstrip()+b'\nLAN=/ICONS/NETWORK.BMP|/SYSTEM/PROGRAMS/NETWORK_NEIGHBORHOOD.BEX\n')
   user_reg='/WINEGATE/prefix/user.reg'
   editor.update(user_reg,desktop_defaults(app_defaults(display_defaults(editor.contents(user_reg)))))
   if a.fifa2000_gpu:

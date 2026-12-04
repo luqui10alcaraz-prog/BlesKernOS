@@ -10,4 +10,5 @@ void swap_slot_free(uint32_t slot);
 bool swap_page_write(uint32_t slot, const void *page);
 bool swap_page_read(uint32_t slot, void *page);
 void swap_stats(swap_stats_t *out);
+bool swap_try_stats(swap_stats_t *out);
 #endif

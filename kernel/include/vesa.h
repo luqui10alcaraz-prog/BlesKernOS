@@ -36,6 +36,11 @@ typedef struct {
 
 bool vesa_register_driver(const vesa_driver_ops_t *ops);
 
+#define X86_VBE_BUFFER 0x7400U
+/* Caller serializes requests and restricts calls to legacy BIOS systems with
+ * one active CPU. Return AX in the low word and BX in the high word. */
+uint32_t x86_vbe_int10(uint32_t ax, uint32_t bx, uint32_t cx, uint32_t dx);
+
 bool vesa_init_from_bootinfo(gfx_info_t *info);
 bool vesa_attach_lfb(gfx_info_t *info, uint32_t framebuffer, uint16_t width, uint16_t height, uint16_t pitch, uint8_t bpp);
 bool vesa_has_lfb(void);

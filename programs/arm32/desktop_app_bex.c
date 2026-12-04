@@ -1,3 +1,4 @@
+#include "../../sdk/include/bleskernos_version.h"
 #include "../../sdk/include/bleskernos_api.h"
 
 #ifndef ARM_APP_MODE
@@ -145,7 +146,7 @@ static void paint(bk_gui_window_t *window, bk_gui_surface_t *surface, void *cont
     if (!bk_gui_window_content_rect(window, &c)) return;
     bk_gui_surface_fill_rect(surface, c, 0x00C0C0C0U);
 #if ARM_APP_MODE == APP_ABOUT
-    draw_line_text(surface, c.x + 22, c.y + 25, "BlesKernOS 0.9 - ARM32", 0x00000080U);
+    draw_line_text(surface, c.x + 22, c.y + 25, "BlesKernOS " BLESKERNOS_VERSION " - ARM32", 0x00000080U);
     draw_line_text(surface, c.x + 22, c.y + 48, "Raspberry Pi 3B / AArch32 Ring 3", 0x00000000U);
     draw_line_text(surface, c.x + 22, c.y + 69, "Aplicacion ELF .BEX aislada del kernel", 0x00000000U);
 #elif ARM_APP_MODE == APP_CALENDAR

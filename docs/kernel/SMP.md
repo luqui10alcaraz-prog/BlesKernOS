@@ -69,8 +69,11 @@ muestra el fallback monoprocesador.
 qemu-system-i386 -accel kvm -cpu qemu32 -smp 4,sockets=1,cores=4,threads=1 -snapshot -drive file=build/bleskernos-ata-user.img,format=raw,if=ide,index=0 -drive file=tests/fixtures/disk-images/programas-extra.img,format=raw,if=ide,index=1 -vga vmware -boot c -m 256M -serial stdio -no-reboot -no-shutdown
 ```
 
-Para WHPX se puede conservar la configuración usada por el proyecto y añadir
-`-smp 4,sockets=1,cores=4,threads=1`.
+En Windows/WHPX usar `tools\run_windows.cmd -CPUs 4` desde la raíz del
+repositorio. El lanzador selecciona `-machine pc,kernel-irqchip=off` para el
+PIC/PIT legado y conserva la aceleración WHPX. Con el irqchip predeterminado
+se reprodujo un fallo de inyección y un bloqueo durante el arranque.
+Ver [configuración y pruebas WHPX](../platform/windows-whpx.md).
 
 Prueba recomendada:
 

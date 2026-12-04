@@ -2,6 +2,7 @@
 #define NETWORK_H
 
 #include "types.h"
+#include "../../sdk/include/bleskernos_net_counters.h"
 
 #define NET_MAC_LENGTH       6U
 #define NET_DEVICE_NAME_MAX 16U
@@ -89,6 +90,19 @@ void netdev_poll(void);
 void netdev_receive(const void *frame, uint16_t length);
 void netdev_set_rx_handler(net_rx_handler_t handler);
 void netdev_get_info(net_info_t *info);
+void netdev_get_counters(bk_net_counters_t *out);
+/* Optional diagnostic hook; kept outside the device ABI. */
+void netdev_register_diagnostic(void (*diagnostic)(void));
+bool netdev_diagnostic(void);
+
+/* Optional extension, separate from net_stack_ops_t so older drivers retain
+ * their original ABI. A zero address disables the secondary DNS server. */
+typedef bool (*net_dns_secondary_set_t)(const uint8_t address[4]);
+typedef bool (*net_dns_secondary_get_t)(uint8_t address[4]);
+void network_register_secondary_dns(net_dns_secondary_set_t set,
+                                    net_dns_secondary_get_t get);
+bool network_set_secondary_dns(const uint8_t address[4]);
+bool network_get_secondary_dns(uint8_t address[4]);
 
 #include "../../sdk/include/bleskernos_socket_info.h"
 typedef uint32_t (*net_socket_inspector_t)(bk_socket_info_t *,uint32_t);

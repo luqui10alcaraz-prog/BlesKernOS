@@ -1,10 +1,8 @@
 # Wine upstream para BlesKernOS i386
 
-Juegos de 32 bits (2026-10-15): [adaptación de superficies, runtime VirGL y pruebas Direct3D/OpenGL](evidence/games32-2026-10-15/README.md).
-
-Actualización de compatibilidad (2026-10-15): [notificaciones de archivos y
-pruebas Windows/Linux](evidence/compat-notify-2026-10-15/README.md). El texto de
-W3 que sigue conserva el registro histórico de esa etapa.
+El sistema incluye TinyX y rutas de gráficos de Mesa y VirGL para aplicaciones
+compatibles. La [documentación de gráficos](graphics/README.md) describe la
+integración. El texto de W3 que sigue conserva el registro de esa etapa.
 
 **W3 aprobada para la inicialización del prefijo de Wine 11.0 y su
 persistencia.** El primer proceso PE deja que ntdll ejecute automáticamente

@@ -749,6 +749,9 @@ void smp_ap_entry(uint32_t cpu_index) {
     if (cpu_index == 0U || cpu_index >= g_cpu_count) {
         for (;;) __asm__ volatile ("cli; hlt");
     }
+    if (!paging_cache_init_cpu()) {
+        for (;;) __asm__ volatile ("cli; hlt");
+    }
     lapic_enable_local();
     g_apic_to_cpu[lapic_id()] = (uint8_t)cpu_index;
     gdt_init_ap(cpu_index);

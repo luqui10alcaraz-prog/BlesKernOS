@@ -2,8 +2,12 @@
 #define GUI_H
 
 #include "../kernel/include/types.h"
+#include "../kernel/include/klock.h"
 
 #include "../sdk/include/bleskernos_font.h"
+
+#define GUI_DAMAGE_MAX 8U
+#define GUI_PRESENT_RECTS_MAX (GUI_DAMAGE_MAX + 2U)
 
 #define GUI_TITLEBAR_HEIGHT 24
 #define GUI_BORDER_SIZE      5
@@ -352,6 +356,8 @@ typedef struct gui_window {
     /* Dedicated GPU screensaver surface: composed above the desktop/deskbar.
      * Append only; earlier public gui_window_t member offsets stay intact. */
     bool native_gpu_saver;
+    /* Published client revision; appended to preserve existing SDK offsets. */
+    uint32_t content_generation;
 } gui_window_t;
 
 struct gui_program {
@@ -456,6 +462,10 @@ struct gui_desktop {
     uint8_t drag_icon_mask[64 * 64];
     uint32_t cursor_busy_count; /* Shared with the Ring-3 Vision compositor. */
 
+    /* Append internal damage state so existing field offsets stay stable. */
+    kspinlock_t damage_lock;
+    uint8_t damage_count;
+    gui_rect_t damage_rects[GUI_DAMAGE_MAX];
 };
 
 typedef struct {
@@ -518,9 +528,23 @@ void gui_gpu_compositor_begin_frame(gui_desktop_t *desktop,
 void gui_gpu_compositor_capture_background(const gui_surface_t *surface);
 void gui_gpu_compositor_capture_window(gui_window_t *window,
                                        const gui_surface_t *surface);
+bool gui_gpu_compositor_reuse_window(gui_window_t *window,gui_surface_t *surface);
+void gui_gpu_compositor_set_damage(gui_rect_t damage);
+bool gui_gpu_compositor_incremental(void);
+bool gui_compositor_move_window_2d(gui_desktop_t *desktop,gui_window_t *window,
+                                    gui_rect_t bounds);
+void gui_desktop_invalidate_outline(gui_desktop_t *desktop,gui_rect_t bounds);
 bool gui_gpu_compositor_publish_viewport(gui_window_t *window,
                                          uint32_t source,
                                          uint16_t width, uint16_t height);
+/* Internal Vision entry point. data is a local, stable packed YUY2 buffer;
+ * never pass a foreign process pointer across Vision IPC. On success the
+ * caller attaches the returned resident RGB viewport using normal z-order. */
+uint32_t gui_gpu_compositor_publish_video(gui_window_t *window,const void *data,
+                                      uint16_t width,uint16_t height,
+                                      uint32_t pitch,uint32_t capacity);
+uint32_t gui_gpu_compositor_publish_video_source(gui_window_t *window,uint32_t source,uint32_t owner,
+                                             uint16_t width,uint16_t height);
 uint32_t gui_gpu_compositor_native_viewport(gui_window_t *window,uint16_t *width,uint16_t *height);
 void gui_gpu_compositor_clear_viewport(gui_window_t *window);
 void gui_gpu_compositor_forget_window(gui_window_t *window);
@@ -623,6 +647,8 @@ void gui_desktop_cleanup_owner(gui_desktop_t *desktop, uint32_t owner_pid);
 gui_window_t *gui_desktop_window_at(gui_desktop_t *desktop, int x, int y);
 void gui_desktop_handle_event(gui_desktop_t *desktop, const gui_event_t *event);
 void gui_desktop_paint(gui_desktop_t *desktop);
+/* Caller owns the desktop/frame lock; does not present or wait on clients. */
+void gui_desktop_prepare_window_content(gui_desktop_t *desktop);
 /* Serializa cambios de modo con el compositor. El repaint se difiere al
  * bucle GUI para no reentrar en callbacks Ring 3 durante la transaccion. */
 void gui_desktop_paint_lock(void);
@@ -661,6 +687,7 @@ bool gui_desktop_set_cursor_image(gui_desktop_t *desktop,
 void gui_desktop_reset_cursor(gui_desktop_t *desktop, uint32_t owner_pid);
 void gui_compositor_busy_begin(void);
 void gui_compositor_busy_end(void);
+void gui_compositor_start_cursor_loader(void);
 bool gui_compositor_tick_cursor(gui_desktop_t *desktop, uint32_t now_tick);
 void gui_desktop_set_cursor_style(gui_desktop_t *desktop,
                                   gui_cursor_style_t style);

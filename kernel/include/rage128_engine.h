@@ -3,6 +3,19 @@
 
 #include "types.h"
 
+/* Both display engines use the same upper VRAM boundary. Reserve this before
+ * the 3D arena is created, even while the video overlay is inactive. The last
+ * 64 KiB includes the hardware cursor; two 320 KiB overlay banks fit RGB32
+ * 320x240 without ever borrowing a 3D allocation or the physical scanout. */
+#define BK_R128_TOP_GUARD_BYTES          (64U * 1024U)
+#define BK_R128_OVERLAY_RESERVED_BYTES   (640U * 1024U)
+
+/* A compiler barrier cannot drain WC stores. A locked stack operation is
+ * available on P6 without requiring SSE/SFENCE support. */
+static inline void r128_vram_write_barrier(void) {
+    __asm__ volatile ("lock; addl $0,0(%%esp)" : : : "memory", "cc");
+}
+
 #define BK_R128_ENGINE_2D_ABI_VERSION 1U
 
 typedef enum {

@@ -57,19 +57,25 @@ static void linux_io_notify(int raw) {
 }
 static void linux_io_wait(uint32_t *empty_rounds,bool armed,uint32_t key,uint32_t ticks) {
     kernel_domain_snapshot_t snapshot;
+    uint64_t started=perfmon_wineserver_scope_begin();
     if(armed) {
         W3P_SCOPE(W3P_IPC_SLEEP,0U);
         kernel_domains_drop_current(&snapshot);
         if(task_event_wait_commit(key,ticks))*empty_rounds=0U;
         else if(*empty_rounds!=0xffffffffU)++*empty_rounds;
         kernel_domains_restore(&snapshot);
-        return;
+    } else {
+        W3P_SCOPE(W3P_IPC_YIELD,0U);
+        if(*empty_rounds<16U) {
+            ++*empty_rounds;
+            linux_io_yield();
+        } else {
+            kernel_domains_drop_current(&snapshot);
+            task_sleep(1U);
+            kernel_domains_restore(&snapshot);
+        }
     }
-    W3P_SCOPE(W3P_IPC_YIELD,0U);
-    if(*empty_rounds<16U) {++*empty_rounds;linux_io_yield();return;}
-    kernel_domains_drop_current(&snapshot);
-    task_sleep(1U);
-    kernel_domains_restore(&snapshot);
+    if(started)perfmon_scope_end(PERF_SCOPE_WINESERVER_IPC,started);
 }
 
 /* Event-backed single-pair polls can sleep until their producer or deadline.
@@ -142,6 +148,9 @@ struct bles_gfx_context {
 typedef struct {
     uint32_t refs,flags; unsigned kind; bles_gfx_context *gfx;
     uint8_t *pcm; uint32_t pcm_rate,pcm_format,pcm_channels,pcm_read,pcm_count,pcm_inflight,pcm_serial;
+    uint32_t pcm_end,pcm_phase;
+    int16_t pcm_previous[2];
+    bool pcm_stereo,pcm_have_previous;
     struct linux_inotify *inotify;
 } linux_device;
 static linux_device linux_devices[128];
@@ -163,9 +172,12 @@ static int linux_device_open(unsigned kind,uint32_t flags) {
         (void)mm_set_allocation_owner(gfx,0U);
     }
     uint8_t *pcm=NULL;
+    bool stereo=false;
     if(kind==4) {
         if(!sound_pcm_available() || !(flags&3))return -19;
+        stereo=sound_stream_available();
         pcm=kmalloc(BK_OSS_QUEUE);if(!pcm)return -BK_ENOMEM;
+        (void)mm_set_allocation_owner(pcm,0U);
         if(__sync_bool_compare_and_swap(&linux_pcm_worker_started,0,1)) {
             if(task_create_kernel("wine-pcm",linux_pcm_worker,NULL)<0) {
                 linux_pcm_worker_started=0;kfree(pcm);return -BK_ENOMEM;
@@ -177,7 +189,8 @@ static int linux_device_open(unsigned kind,uint32_t flags) {
     for(unsigned i=0;i<128;i++) if(!linux_devices[i].refs) {
         linux_devices[i]=(linux_device){.refs=1,.flags=flags,.kind=kind,
             .gfx=gfx,.pcm=pcm,.pcm_rate=44100,
-            .pcm_format=BK_OSS_S16,.pcm_channels=2,.pcm_serial=++linux_pcm_serial};
+            .pcm_format=BK_OSS_S16,.pcm_channels=2,.pcm_serial=++linux_pcm_serial,
+            .pcm_stereo=stereo};
         raw=LINUX_DEVICE_BASE+i;break;
     }
     kspin_unlock_irqrestore(&linux_io_lock,lock);
@@ -396,6 +409,38 @@ static void bles_gfx_launch_busy(bles_gfx_context *gfx, bool busy) {
 static int32_t bles_gfx_ioctl_pinned(linux_device *device,uint32_t request,uint32_t argument) {
     bles_gfx_context *gfx=device->gfx;
     if(!gfx)return -BK_ENOTTY;
+    if(request==BLES_GFX_WARP_POINTER) {
+        bles_gfx_pointer_t pointer;
+        if(!copy_from_user(&pointer,(const void *)(uintptr_t)argument,sizeof(pointer)))
+            return -BK_EFAULT;
+        gui_desktop_t *desktop=gui_get_desktop();
+        if(!desktop || gfx->instance_id!=task_current_process_id())
+            return -BK_EINVAL;
+        uint32_t lock=kspin_lock_irqsave(&linux_io_lock);
+        for(unsigned i=0;i<BLES_GFX_MAX_SURFACES;i++) {
+            bles_gfx_surface *surface=&gfx->surfaces[i];
+            gui_window_t *window=surface->window;
+            if(!surface->active || !window || window!=desktop->focused_window ||
+               !window->input_enabled || window->destroy_state)
+                continue;
+            gui_rect_t content=gui_window_content_rect(window);
+            if(pointer.x<(int32_t)surface->source_x || pointer.y<(int32_t)surface->source_y)
+                break;
+            int x=pointer.x-(int32_t)surface->source_x;
+            int y=pointer.y-(int32_t)surface->source_y;
+            if(x>=content.w || y>=content.h)
+                break;
+            x+=content.x;
+            y+=content.y;
+            if(x<0 || x>=desktop->surface.width || y<0 || y>=desktop->surface.height)
+                break;
+            mouse_set_position(x,y);
+            kspin_unlock_irqrestore(&linux_io_lock,lock);
+            return 0;
+        }
+        kspin_unlock_irqrestore(&linux_io_lock,lock);
+        return -BK_EAGAIN;
+    }
     if(request==BLES_GFX_NATIVE_FULLSCREEN)return bles_gfx_native_fullscreen(gfx,argument);
     if(request==BLES_GFX_NATIVE_EXIT_REQUEST) {
         /* glmark2 calls this from its own render thread each frame. The
@@ -1055,10 +1100,16 @@ static int linux_install_fd(syscall_resources_t *r,int raw,uint32_t flags) {
 static int linux_pair_create(bool pipe,bool connected,uint32_t flags) {
     void *allocation;uint32_t size;
     uint32_t capacity=pipe?LINUX_PIPE_BUF:LINUX_SOCKET_BUFFER;
-    linux_io_pair *p=mm_alloc_guarded_stack(sizeof(*p)+2U*capacity,false,&allocation,&size);
+    bool compact_pipe=false;
+#if BLESK_WINE_LOW_RAM_EXPERIMENT
+    compact_pipe=pipe && mm_physical_top()>=56U*1024U*1024U && mm_physical_top()<72U*1024U*1024U;
+#endif
+    linux_io_pair *p=compact_pipe
+        ? mm_alloc_guarded_storage(sizeof(*p)+capacity,&allocation,&size)
+        : mm_alloc_guarded_stack(sizeof(*p)+2U*capacity,false,&allocation,&size);
     if(!p)return -BK_ENOMEM;
     kmemset(p,0,sizeof(*p));p->allocation=allocation;p->size=size;p->pipe=pipe;p->connected=connected;p->capacity=capacity;
-    for(unsigned i=0;i<2;i++)p->end[i].buffer=(uint8_t *)(p+1)+i*capacity;
+    for(unsigned i=0;i<2;i++)p->end[i].buffer=(uint8_t *)(p+1)+(compact_pipe?0U:i*capacity);
     for(unsigned i=0;i<2;i++){p->end[i].refs=connected||!i?1:0;p->end[i].flags=flags&0x800;
         p->end[i].pid=task_current_process_id();}
     if(pipe){p->end[0].write_closed=true;p->end[1].read_closed=true;}

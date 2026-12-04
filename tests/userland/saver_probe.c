@@ -120,9 +120,22 @@ void bleskernos_program_main(gui_desktop_t *desktop) {
 #endif
       && !bk_proc_exit_requested()) {
         if(ss_frame_due(bk_sys_uptime_ms(),&last)){
+#if SAVER_KIND == 1 && !defined(SAVER_BASELINE)
+            ss_logo_request_frame(live,bk_sys_uptime_ms());
+#else
             bk_gui_desktop_invalidate_all(desktop);bk_gui_request_paint();
+#endif
         }
         bk_sys_sleep_ms(5U);
     }
+#if !defined(SAVER_BASELINE)
+#if SAVER_KIND == 1
+    if(g_ss_logo)ss_logo_close(desktop,g_ss_logo);
+#elif SAVER_KIND == 2
+    if(g_ss_balls)ss_balls_cleanup(desktop,g_ss_balls);
+#else
+    if(g_ss_pipes)ss_pipes_cleanup(desktop,g_ss_pipes);
+#endif
+#endif
     kprintf("[SAVERPROBE] CLOSED frames=%u elapsed_ms=%u\n",probe_frames,bk_sys_uptime_ms()-probe_started);
 }

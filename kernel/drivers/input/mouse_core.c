@@ -2,6 +2,7 @@
 #include "../../include/memory.h"
 #include "../../include/task.h"
 #include "../../include/klock.h"
+#include "../../include/vision_ipc.h"
 #include "../../../sdk/include/bleskernos_input.h"
 
 static const mouse_driver_ops_t *g_mouse_driver;
@@ -29,13 +30,15 @@ void mouse_publish_state(const mouse_state_t *state) {
   uint32_t previous=(mouse_head+MOUSE_EVENTS-1U)%MOUSE_EVENTS;
   /* Movement may be coalesced; button and wheel transitions remain distinct. */
   if(!edge && !mouse_edges[previous]) {
-   mouse_events[previous]=*state;kspin_unlock_irqrestore(&mouse_events_lock,flags);return;
+   mouse_events[previous]=*state;kspin_unlock_irqrestore(&mouse_events_lock,flags);
+   vision_ipc_notify_work();return;
   }
  }
  uint32_t next=(mouse_head+1U)%MOUSE_EVENTS;
  if(next==mouse_tail)mouse_tail=(mouse_tail+1U)%MOUSE_EVENTS;
  mouse_events[mouse_head]=*state;mouse_edges[mouse_head]=edge;mouse_head=next;
  kspin_unlock_irqrestore(&mouse_events_lock,flags);
+ vision_ipc_notify_work();
 }
 bool mouse_pop_event(mouse_state_t *state) {
  if(!state)return false;

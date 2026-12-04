@@ -1,0 +1,86 @@
+--- a/programs/services/services.h
++++ b/programs/services/services.h
+@@ -26,7 +26,7 @@
+ struct scmdatabase
+ {
+     HKEY root_key;
+-    LONG service_start_lock;
++    HANDLE service_start_lock;
+     struct list processes;
+     struct list services;
+     CRITICAL_SECTION cs;
+@@ -75,7 +75,7 @@
+ struct service_entry *scmdatabase_find_service_by_displayname(struct scmdatabase *db, LPCWSTR name);
+ DWORD scmdatabase_add_service(struct scmdatabase *db, struct service_entry *entry);
+ 
+-BOOL scmdatabase_lock_startup(struct scmdatabase *db, int timeout);
++BOOL scmdatabase_lock_startup(struct scmdatabase *db, DWORD timeout);
+ void scmdatabase_unlock_startup(struct scmdatabase *db);
+ 
+ void scmdatabase_lock(struct scmdatabase *db);
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -627,7 +627,12 @@
+     if (!*db)
+         return ERROR_NOT_ENOUGH_SERVER_MEMORY;
+ 
+-    (*db)->service_start_lock = FALSE;
++    if (!((*db)->service_start_lock = CreateSemaphoreW(NULL, 1, 1, NULL)))
++    {
++        err = GetLastError();
++        free(*db);
++        return err;
++    }
+     list_init(&(*db)->processes);
+     list_init(&(*db)->services);
+ 
+@@ -638,7 +643,11 @@
+                           REG_OPTION_NON_VOLATILE, MAXIMUM_ALLOWED, NULL,
+                           &(*db)->root_key, NULL);
+     if (err != ERROR_SUCCESS)
++    {
++        DeleteCriticalSection(&(*db)->cs);
++        CloseHandle((*db)->service_start_lock);
+         free(*db);
++    }
+ 
+     return err;
+ }
+@@ -646,6 +655,7 @@
+ static void scmdatabase_destroy(struct scmdatabase *db)
+ {
+     RegCloseKey(db->root_key);
++    CloseHandle(db->service_start_lock);
+     db->cs.DebugInfo->Spare[0] = 0;
+     DeleteCriticalSection(&db->cs);
+     free(db);
+@@ -715,23 +725,16 @@
+     return ERROR_SUCCESS;
+ }
+ 
+-BOOL scmdatabase_lock_startup(struct scmdatabase *db, int timeout)
+-{
+-    while (InterlockedCompareExchange(&db->service_start_lock, TRUE, FALSE))
+-    {
+-        if (timeout != INFINITE)
+-        {
+-            timeout -= 10;
+-            if (timeout <= 0) return FALSE;
+-        }
+-        Sleep(10);
+-    }
+-    return TRUE;
++BOOL scmdatabase_lock_startup(struct scmdatabase *db, DWORD timeout)
++{
++    /* The start gate is process-wide, with a finite timeout for RPC callers.
++     * A semaphore preserves the non-recursive gate without periodic wakeups. */
++    return WaitForSingleObject(db->service_start_lock, timeout) == WAIT_OBJECT_0;
+ }
+ 
+ void scmdatabase_unlock_startup(struct scmdatabase *db)
+ {
+-    InterlockedCompareExchange(&db->service_start_lock, FALSE, TRUE);
++    ReleaseSemaphore(db->service_start_lock, 1, NULL);
+ }
+ 
+ void scmdatabase_lock(struct scmdatabase *db)

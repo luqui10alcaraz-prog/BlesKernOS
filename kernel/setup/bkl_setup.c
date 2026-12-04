@@ -10,8 +10,8 @@
 #include "../libc/include/string.h"
 
 #define BKL_PATH_MAX 260U
-#define BKL_IO_BUFFER (32U * 1024U)
-#define BKL_READ_BUFFER (32U * 1024U)
+#define BKL_IO_BUFFER (128U * 1024U)
+#define BKL_READ_BUFFER (64U * 1024U)
 #define BKL_STORE_BUFFER 4096U
 #define BKL_MAX_PARTS 256U
 #define VGA_TEXT_MEMORY ((volatile uint16_t *)0x000B8000U)
@@ -21,6 +21,8 @@
 #define BKL_REC_END 0U
 #define BKL_REC_DIR 1U
 #define BKL_REC_FILE 2U
+#define BKL_REC_FILE_MODE 3U
+#define BKL_MODE_UNSPECIFIED 0xFFFFU
 
 #define BKL_METHOD_STORE 0U
 #define BKL_METHOD_LZSS 1U
@@ -31,7 +33,7 @@
 /* Set to 1 to restore per-file logs (slow on physical COM1). */
 #define BKL_VERBOSE_FILE_LOGS 0
 /* Files that fit in the decoder buffer can be verified before any disk write. */
-#define BKL_SMALL_FILE_LIMIT BKL_IO_BUFFER
+#define BKL_SMALL_FILE_LIMIT (32U * 1024U)
 #define BKL_UI_PROGRESS_BYTES (128U * 1024U)
 
 typedef struct {
@@ -42,13 +44,13 @@ typedef struct {
     const char *single_path;
     uint32_t total_read;
     uint32_t read_position;
+    uint32_t read_ticks;
+    uint8_t *read_buffer;
+    uint8_t *write_buffer;
+    uint32_t read_capacity, write_capacity;
     uint32_t read_available;
     uint32_t physical_reads;
 } bkl_stream_t;
-
-/* A single BKL extraction is active at a time (like g_bkl_writer). Keep the
- * read-ahead buffer static so it does not consume the SETUP worker stack. */
-static uint8_t g_bkl_read_ahead[BKL_READ_BUFFER];
 
 static uint16_t bkl_cell(char c, uint8_t attr) {
     return (uint16_t)(((uint16_t)attr << 8) | (uint8_t)c);
@@ -138,11 +140,13 @@ static bool stream_read(bkl_stream_t *stream, void *buffer, uint32_t size) {
             int got;
             if (stream->fd < 0 && !stream_open_part(stream, stream->part_index))
                 return false;
-            got = vfs_read(stream->fd, g_bkl_read_ahead, BKL_READ_BUFFER);
+            uint32_t start = pit_get_ticks();
+            got = vfs_read(stream->fd, stream->read_buffer, stream->read_capacity);
+            stream->read_ticks += pit_get_ticks() - start;
             stream->physical_reads++;
             if (got < 0) {
                 kprintf("[SETUP:BKL3] ERROR read part=%u offset=%u request=%u\n",
-                        stream->part_index, stream->part_offset, BKL_READ_BUFFER);
+                        stream->part_index, stream->part_offset, stream->read_capacity);
                 return false;
             }
             if (got == 0) {
@@ -160,7 +164,7 @@ static bool stream_read(bkl_stream_t *stream, void *buffer, uint32_t size) {
         available = stream->read_available - stream->read_position;
         take = size - done;
         if (take > available) take = available;
-        kmemcpy(out + done, g_bkl_read_ahead + stream->read_position, take);
+        kmemcpy(out + done, stream->read_buffer + stream->read_position, take);
         stream->read_position += take;
         done += take;
         stream->part_offset += take;
@@ -219,7 +223,7 @@ static const char *bkl_method_name(uint8_t method) {
 }
 
 typedef struct {
-    uint8_t chunk[BKL_IO_BUFFER];
+    uint8_t *chunk;
     uint32_t chunk_used;
     int fd;
     char temp_path[BKL_PATH_MAX + 8U];
@@ -246,6 +250,8 @@ static uint32_t g_bkl_direct_files;
 static uint32_t g_bkl_legacy_files;
 static uint64_t g_bkl_direct_commit_ms;
 static uint64_t g_bkl_legacy_commit_ms;
+static uint32_t g_bkl_write_ticks;
+static uint32_t g_bkl_write_calls;
 
 static volatile uint32_t g_bkl_progress_sequence;
 static bkl_setup_progress_t g_bkl_progress;
@@ -332,14 +338,17 @@ static void bkl_debug_progress(bkl_writer_t *writer, bool force) {
     writer->debug_next_bytes = writer->produced + BKL_DEBUG_PROGRESS_BYTES;
 }
 
-/* Write decoded bytes incrementally, retaining only a 4 KiB output buffer
- * and the 4 KiB LZSS history. A .BKNEW file is committed after CRC passes. */
+/* Batch streaming writes to limit BFS4 journal transactions. The LZSS
+ * history remains 4 KiB and .BKNEW is published only after CRC passes. */
 static bool bkl_writer_flush(bkl_writer_t *writer) {
     uint32_t offset = 0U;
     if (!writer || writer->fd < 0) return false;
     while (offset < writer->chunk_used) {
+        uint32_t start = pit_get_ticks();
         int wrote = vfs_write(writer->fd, writer->chunk + offset,
                               writer->chunk_used - offset);
+        g_bkl_write_ticks += pit_get_ticks() - start;
+        g_bkl_write_calls++;
         if (wrote <= 0) return false;
         offset += (uint32_t)wrote;
     }
@@ -360,7 +369,7 @@ static bool bkl_writer_byte(bkl_writer_t *writer, uint8_t value) {
     writer->chunk[writer->chunk_used++] = value;
     /* For a small file keep the complete payload in RAM until CRC passes.
      * Large-file writers have an open FD and continue streaming normally. */
-    if (writer->chunk_used == sizeof(writer->chunk) && writer->fd >= 0 &&
+    if (writer->chunk_used == writer->stream->write_capacity && writer->fd >= 0 &&
         !bkl_writer_flush(writer)) return false;
     writer->window[writer->window_pos] = value;
     writer->window_pos = (writer->window_pos + 1U) & (BKL_LZ_WINDOW - 1U);
@@ -438,13 +447,14 @@ static bool bkl_decode_lzss(bkl_stream_t *stream, bkl_writer_t *writer,
 static bool bkl_decode_file(bkl_stream_t *stream, const char *path,
                             uint8_t method, uint32_t original_size,
                             uint32_t encoded_size, uint32_t expected_crc,
-                            uint32_t file_index, uint32_t file_total) {
+                            uint16_t mode, uint32_t file_index, uint32_t file_total) {
     bkl_writer_t *writer = &g_bkl_writer;
     bool ok;
     uint32_t actual_crc;
     uint32_t write_start;
     uint32_t start_tick = pit_get_ticks();
     kmemset(writer, 0, sizeof(*writer));
+    writer->chunk = stream->write_buffer;
     writer->capacity = original_size;
     writer->stream = stream;
     writer->debug_path = path;
@@ -531,6 +541,11 @@ static bool bkl_decode_file(bkl_stream_t *stream, const char *path,
                         path, vfs_last_error_text());
                 return false;
             }
+            if (mode != BKL_MODE_UNSPECIFIED && !vfs_set_mode(path, mode)) {
+                kprintf("[SETUP:BKL3] ERROR file mode=%x path=%s\n", mode, path);
+                (void)vfs_remove(path);
+                return false;
+            }
             direct = true;
             ++g_bkl_direct_files;
             g_bkl_direct_commit_ms += bkl_elapsed_ms(write_start);
@@ -555,6 +570,11 @@ static bool bkl_decode_file(bkl_stream_t *stream, const char *path,
 #endif
         if (!bkl_writer_flush(writer) || !vfs_flush(writer->fd)) {
             kprintf("[SETUP:BKL3] ERROR temp write/flush failed path=%s\n", path);
+            bkl_writer_abort(writer);
+            return false;
+        }
+        if (mode != BKL_MODE_UNSPECIFIED && !vfs_set_mode(writer->temp_path, mode)) {
+            kprintf("[SETUP:BKL3] ERROR temp mode=%x path=%s\n", mode, path);
             bkl_writer_abort(writer);
             return false;
         }
@@ -592,6 +612,27 @@ static bool bkl_decode_file(bkl_stream_t *stream, const char *path,
     return true;
 }
 
+static bool bkl_extract_stream(bkl_stream_t *stream, bool text_progress);
+
+static bool bkl_extract_buffered(bkl_stream_t *stream, bool text_progress) {
+    stream->read_capacity = BKL_READ_BUFFER;
+    stream->write_capacity = BKL_IO_BUFFER;
+    uint8_t *buffer = kmalloc(stream->read_capacity + stream->write_capacity);
+    if (!buffer) {
+        stream->read_capacity = stream->write_capacity = BKL_SMALL_FILE_LIMIT;
+        buffer = kmalloc(stream->read_capacity + stream->write_capacity);
+    }
+    if (!buffer) {
+        kprintf("[SETUP:BKL3] ERROR insufficient memory for extraction buffers\n");
+        return false;
+    }
+    stream->read_buffer = buffer;
+    stream->write_buffer = buffer + stream->read_capacity;
+    bool ok = bkl_extract_stream(stream, text_progress);
+    kfree(buffer);
+    return ok;
+}
+
 bool bkl_setup_pending(void) {
     vfs_dir_entry_t entry;
     return vfs_stat("/SETUP/PENDING.DAT", &entry) &&
@@ -616,6 +657,7 @@ static bool bkl_extract_stream(bkl_stream_t *stream, bool text_progress) {
     uint32_t start_tick = pit_get_ticks();
     g_bkl_direct_files = g_bkl_legacy_files = 0U;
     g_bkl_direct_commit_ms = g_bkl_legacy_commit_ms = 0U;
+    g_bkl_write_ticks = g_bkl_write_calls = 0U;
 
     bkl_progress_publish(1U, BKL_SETUP_PHASE_READING_HEADER,
                          0U, 0U, 0U, 0U, stream,
@@ -666,8 +708,9 @@ static bool bkl_extract_stream(bkl_stream_t *stream, bool text_progress) {
                 kprintf("[SETUP:BKL3] ERROR mkdir failed path=%s\n", path);
                 return false;
             }
-        } else if (type == BKL_REC_FILE) {
+        } else if (type == BKL_REC_FILE || type == BKL_REC_FILE_MODE) {
             uint8_t method;
+            uint16_t mode = BKL_MODE_UNSPECIFIED;
             uint32_t original_size;
             uint32_t encoded_size;
             uint32_t expected_crc;
@@ -678,11 +721,16 @@ static bool bkl_extract_stream(bkl_stream_t *stream, bool text_progress) {
                 kprintf("[SETUP:BKL3] ERROR truncated metadata path=%s\n", path);
                 return false;
             }
+            if (type == BKL_REC_FILE_MODE &&
+                (!stream_u16(stream, &mode) || mode > 0777U)) {
+                kprintf("[SETUP:BKL3] ERROR invalid file mode path=%s\n", path);
+                return false;
+            }
             file_done++;
             if (text_progress)
                 bkl_screen_progress(file_done, file_total, path);
             if (!bkl_decode_file(stream, path, method, original_size,
-                                 encoded_size, expected_crc,
+                                 encoded_size, expected_crc, mode,
                                  file_done, file_total)) return false;
         } else {
             kprintf("[SETUP:BKL3] ERROR unknown record type=%u path=%s\n", type, path);
@@ -698,6 +746,9 @@ static bool bkl_extract_stream(bkl_stream_t *stream, bool text_progress) {
             "vfs-reads=%u elapsed=%ums\n",
             file_done, dir_done, stream->total_read,
             stream->physical_reads, bkl_elapsed_ms(start_tick));
+    kprintf("[SETUP:BKL3:STAGES] read_ticks=%u writes=%u write_ticks=%u hz=%u\n",
+            stream->read_ticks, g_bkl_write_calls, g_bkl_write_ticks,
+            pit_get_frequency_hz());
     bkl_progress_publish(1U, BKL_SETUP_PHASE_PACKAGE_DONE,
                          file_done, file_total, 0U, 0U, stream,
                          stream->single_path);
@@ -726,7 +777,7 @@ bool bkl_setup_extract_package(const char *path) {
         vfs_close(stream.fd);
         return false;
     }
-    ok = bkl_extract_stream(&stream, false);
+    ok = bkl_extract_buffered(&stream, false);
     if (stream.fd >= 0) vfs_close(stream.fd);
     vfs_bulk_write_end();
     kprintf("[SETUP:BKL3] extract %s path=%s bytes-read=%u "
@@ -770,7 +821,7 @@ bool bkl_setup_finalize(void) {
         vfs_close(stream.fd);
         return false;
     }
-    ok = bkl_extract_stream(&stream, true);
+    ok = bkl_extract_buffered(&stream, true);
     if (stream.fd >= 0) vfs_close(stream.fd);
     vfs_bulk_write_end();
     if (!ok) return false;

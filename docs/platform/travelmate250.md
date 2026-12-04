@@ -1,5 +1,14 @@
 # Acer TravelMate 250: soporte de hardware
 
+Segunda fase Intel: [implementación, imagen USB, benchmarks y revisión de
+estabilidad](../graphics/INTEL_GEN2_PHASE2_2026-11-23.md). Cursor físico opcional
+apagado en la imagen normal; validación del portátil todavía pendiente.
+
+Actualización del 23 de noviembre de 2026: se añadieron superficies 2D GGTT,
+presentación de daño por blitter y la corrección de destinos no POT de Mesa.
+Ver [pruebas e imágenes Intel Gen2](../graphics/INTEL_GEN2_2026-11-23.md).
+Incluye compilación y pruebas host/i386; sigue pendiente la validación física.
+
 Implementación del 15 de octubre de 2026. Se trata del TravelMate **250 / serie
 240–250**, no del 2500, que usa otro chipset gráfico. La identificación siguiente
 procede de la guía de servicio de Acer; todavía debe confirmarse con el PCI del
@@ -19,9 +28,14 @@ para él. CardBus, módem, suspensión y control térmico no se certifican en es
 ## Vídeo
 
 Se agregó 8086:3582 a la tabla real. Gen2 usa apertura en BAR0 y MMIO en BAR1,
-a diferencia de los GMA posteriores. Se conserva el modo programado por el BIOS,
-la selección del plano LCD, su stride y su offset. No se reemplazan PLL/LVDS ni
-se anuncian cambios arbitrarios de resolución: sólo el modo activo del firmware.
+a diferencia de los GMA posteriores. Al arrancar adopta el modo programado por
+el BIOS. Desde Pantalla se puede cambiar en vivo a los modos lineales
+compatibles de 8, 16 y 32 bpp que anuncia VBE. El BIOS programa el panel y el
+driver vuelve a leer el plano y su stride. Si falla la validación del modo
+nuevo, intenta restaurar el anterior. Esta ruta requiere una sola CPU activa.
+Si la lista del BIOS no es utilizable, se conserva el modo de arranque.
+El cambio VBE se probó en QEMU con VGA emulada. Queda por verificar qué modos
+acepta el BIOS Phoenix de la TravelMate física.
 
 Aceleración 2D de relleno y copia, incluidos solapamientos mediante una fila
 intermedia, a 16/32 bpp. Se exige una prueba real fuera de pantalla de COLOR_BLT y
@@ -39,8 +53,14 @@ con color Gouraud, Z16 con funciones de comparación, mezcla alfa, transferencia
 de color/profundidad y presentación. Se integra mediante la ABI GFX3D con el
 backend existente de Mesa 3.5 que usan los protectores. Se habilita sólo en modo
 32 bpp y después de una autoprueba GPU de color, profundidad y mezcla. Las
-texturas, shaders, operaciones GL no soportadas y la falta de memoria permanecen
-en software. Esto **no es un driver OpenGL completo ni una certificación de
+texturas ARGB/XRGB POT, filtros nearest/bilineal, repetición, MODULATE y alpha
+test se añadieron el 30 de octubre, con una autoprueba GPU independiente antes
+de anunciar sus capacidades. Si falla sin bloquear el motor, se conserva el
+subconjunto sin texturas. Mipmaps nativos, DECAL, multitextura, shaders,
+operaciones GL no soportadas y la falta de memoria permanecen en software.
+Esta ampliación sólo se verificó por compilación; detalles en
+[Intel Gen2 fluid](../graphics/INTEL_GEN2_FLUID_2026-10-30.md).
+Esto **no es un driver OpenGL completo ni una certificación de
 aceleración en el equipo físico**. QEMU no emula esta GPU; la autoprueba en el
 TravelMate y una sesión real de los protectores siguen pendientes.
 

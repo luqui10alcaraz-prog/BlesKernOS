@@ -2,6 +2,7 @@
 #include "../../include/block.h"
 #include "../../include/memory.h"
 #include "../../include/pic.h"
+#include "../../include/rtc.h"
 #include "../../include/vga.h"
 #include "../../include/bootsplash.h"
 
@@ -353,14 +354,8 @@ static bool floppy_write_block(block_device_t *dev UNUSED, uint32_t lba,
     return true;
 }
 
-static uint8_t cmos_read(uint8_t reg) {
-    outb(0x70, reg);
-    io_wait();
-    return inb(0x71);
-}
-
 void floppy_init(void) {
-    uint8_t drives = cmos_read(0x10);
+    uint8_t drives = rtc_cmos_read_register(0x10);
     g_floppy_media = (uint8_t)(drives >> 4);
     if (g_floppy_media == 0) {
         kprintf("  [FDC] No se detecto unidad de disquete en CMOS\n");

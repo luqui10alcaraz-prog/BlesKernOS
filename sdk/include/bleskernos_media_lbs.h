@@ -37,6 +37,10 @@ uint32_t bk_media_video_frame_duration(bk_media_video_t *, uint32_t frame);
 uint32_t bk_media_video_frame_time(bk_media_video_t *, uint32_t frame);
 const char *bk_media_video_format_name(bk_media_video_t *);
 const char *bk_media_quality_name(bk_media_quality_t);
+/* Optional accelerated MPEG path, caller must clear its viewport on fallback. */
+bool bk_media_video_gpu_supported(void);
+bool bk_media_video_publish_gpu(bk_media_video_t *,bk_gui_window_t *,bk_gui_rect_t);
+void bk_media_video_gpu_release(bk_media_video_t *);
 bool bk_media_video_draw(bk_gui_surface_t *, bk_media_video_t *, bk_gui_rect_t,
                         bk_media_quality_t, bk_media_render_stats_t *);
 void bk_media_audio_seek(bk_media_video_t *, uint32_t ms,

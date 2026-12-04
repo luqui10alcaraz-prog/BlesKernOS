@@ -246,6 +246,22 @@ void gui_gfx_fill_rounded_rect(gui_surface_t *surface, gui_rect_t rect, int radi
 }
 
 void gui_gfx_draw_line(gui_surface_t *surface, int x0, int y0, int x1, int y1, uint32_t color) {
+    /* Widget borders are overwhelmingly axis-aligned. Clip/fill the span
+     * once instead of checking storage and clip again for every pixel. */
+    if (y0 == y1 || x0 == x1) {
+        gui_rect_t clip;
+        if (!surface || !surface->pixels ||
+            !gui_rect_intersect(surface->clip, gui_gfx_storage_bounds(surface), &clip)) return;
+        int left = x0 < x1 ? x0 : x1, right = x0 > x1 ? x0 : x1;
+        int top = y0 < y1 ? y0 : y1, bottom = y0 > y1 ? y0 : y1;
+        if (left < clip.x) left = clip.x;
+        if (top < clip.y) top = clip.y;
+        if (right >= clip.x + clip.w) right = clip.x + clip.w - 1;
+        if (bottom >= clip.y + clip.h) bottom = clip.y + clip.h - 1;
+        if (left <= right && top <= bottom)
+            gui_gfx_fill_rect(surface, (gui_rect_t){left, top, right-left+1, bottom-top+1}, color);
+        return;
+    }
     int dx = x1 > x0 ? x1 - x0 : x0 - x1;
     int sx = x0 < x1 ? 1 : -1;
     int dy = y1 > y0 ? y0 - y1 : y1 - y0;
@@ -300,6 +316,7 @@ bool gui_rect_contains(gui_rect_t rect, int x, int y) {
     return x >= rect.x && y >= rect.y && x < rect.x + rect.w && y < rect.y + rect.h;
 }
 
+#ifndef GUI_RASTER_DRAW_ONLY
 void gui_scrollbar_init_vertical(gui_scrollbar_t *bar, gui_rect_t bounds,
                                  uint32_t value, uint32_t visible,
                                  uint32_t total) {
@@ -535,3 +552,4 @@ bool gui_scrollbar_handle_event_vertical(const gui_scrollbar_t *bar,
     }
     return false;
 }
+#endif /* GUI_RASTER_DRAW_ONLY */

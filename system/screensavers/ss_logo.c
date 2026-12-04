@@ -70,20 +70,30 @@ static void ss_logo_move_axis(int *position, int *velocity, int limit, uint32_t 
     *velocity = phase < (uint32_t)limit ? (int)speed : -(int)speed;
 }
 
+static void ss_logo_request_frame(ss_logo_state_t *st, uint32_t now) {
+    if (!st || !st->active || !st->desktop) return;
+    int old_x = st->x, old_y = st->y;
+    uint32_t steps = (uint32_t)(now - st->last_motion_ms) / 10U;
+    st->last_motion_ms += steps * 10U;
+    ss_logo_move_axis(&st->x, &st->dx, st->desktop->surface.width - 208, steps);
+    ss_logo_move_axis(&st->y, &st->dy, st->desktop->surface.height - 58, steps);
+
+    /* Publish motion before requesting the callback. Moving inside paint
+     * could put the logo outside the damage clip after a delayed upcall. */
+    if (st->x == old_x && st->y == old_y) return;
+    int left = st->x < old_x ? st->x : old_x;
+    int top = st->y < old_y ? st->y : old_y;
+    int right = (st->x > old_x ? st->x : old_x) + 208;
+    int bottom = (st->y > old_y ? st->y : old_y) + 58;
+    bk_gui_desktop_invalidate_rect(st->desktop,
+        (gui_rect_t){left, top, right - left, bottom - top});
+    bk_gui_request_paint();
+}
+
 static void ss_logo_paint(gui_program_t *program, gui_desktop_t *desktop,
                           gui_surface_t *surface) {
     ss_logo_state_t *st = (ss_logo_state_t *)program->state;
-    uint32_t now;
-    int logo_w = 208;
-    int logo_h = 58;
-
     if (!st || !desktop || !surface || !st->active) return;
-
-    now = bk_sys_uptime_ms();
-    uint32_t steps = (uint32_t)(now - st->last_motion_ms) / 10U;
-    st->last_motion_ms += steps * 10U;
-    ss_logo_move_axis(&st->x,&st->dx,surface->width-logo_w,steps);
-    ss_logo_move_axis(&st->y,&st->dy,surface->height-logo_h,steps);
 
     bk_gui_gfx_clear(surface, 0x00000000);
     draw_stars(surface, st);
@@ -121,13 +131,14 @@ static void ss_logo_close(gui_desktop_t *desktop, ss_logo_state_t *st) {
 static bool ss_logo_event(gui_program_t *program, gui_desktop_t *desktop,
                           const gui_event_t *event) {
     ss_logo_state_t *st = program ? (ss_logo_state_t *)program->state : NULL;
+    (void)desktop;
 
     if (!st || !event) return false;
     if (ss_logo_is_input_event(event) &&
         (int32_t)(bk_sys_uptime_ms() - st->input_armed_ms) < 0)
         return true;
     if (ss_logo_is_input_event(event)) {
-        ss_logo_close(desktop, st);
+        st->active = false;
         return true;
     }
     return false;
@@ -136,10 +147,11 @@ static bool ss_logo_event(gui_program_t *program, gui_desktop_t *desktop,
 bool ss_logo_is_active(void);
 bool ss_logo_handle_global_event(gui_desktop_t *desktop,
                                  const gui_event_t *event) {
+    (void)desktop;
     if (!ss_logo_is_active() || !ss_logo_is_input_event(event)) return false;
     if ((int32_t)(bk_sys_uptime_ms() - g_ss_logo->input_armed_ms) < 0)
         return true;
-    ss_logo_close(desktop, g_ss_logo);
+    g_ss_logo->active = false;
     return true;
 }
 
@@ -187,19 +199,18 @@ void ss_logo_main(gui_desktop_t *desktop) {
 
     if (!target || ss_logo_is_active()) return;
     ss_logo_open_from_desktop(target);
-    if (!ss_logo_is_active()) return;
+    if (!g_ss_logo) return;
 
     /* Keep callbacks alive and request only the next animation frame. */
     last_request = bk_sys_uptime_ms();
     while (ss_logo_is_active() && !bk_proc_exit_requested()) {
         if (ss_frame_due(bk_sys_uptime_ms(), &last_request)) {
-            bk_gui_desktop_invalidate_all(target);
-            bk_gui_request_paint();
+            ss_logo_request_frame(g_ss_logo, bk_sys_uptime_ms());
         }
         bk_sys_sleep_ms(5U);
     }
 
-    if (bk_proc_exit_requested() && ss_logo_is_active())
+    if (g_ss_logo)
         ss_logo_close(target, g_ss_logo);
 }
 

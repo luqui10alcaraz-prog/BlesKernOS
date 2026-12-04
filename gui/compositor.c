@@ -1,4 +1,5 @@
 #include "gui.h"
+#include "damage.h"
 #include "../sdk/include/bleskernos_input.h"
 
 #include "../kernel/include/gfx.h"
@@ -10,6 +11,9 @@
 #include "../kernel/libc/include/stdio.h"
 #include "image.h"
 #include "../kernel/include/pit.h"
+#ifdef BLES_VISION_SERVICE
+#include "../kernel/include/api.h"
+#endif
 #define GUI_DEFAULT_CURSOR_WIDTH  17
 #define GUI_DEFAULT_CURSOR_HEIGHT 17
 
@@ -223,7 +227,7 @@ static uint16_t compositor_cursor_frame(const system_cursor_t *cursor,
     return 0U;
 }
 
-static const system_cursor_t *compositor_system_cursor(gui_cursor_style_t style) {
+static const system_cursor_t *compositor_load_system_cursor(gui_cursor_style_t style) {
     system_cursor_t *cursor;
     const char *path;
     void *file = NULL;
@@ -256,8 +260,46 @@ static const system_cursor_t *compositor_system_cursor(gui_cursor_style_t style)
         kfree(cursor->animation); kfree(cursor); return NULL;
     }
 #endif
-    g_system_cursors[(uint32_t)style] = cursor;
+    __atomic_store_n(&g_system_cursors[(uint32_t)style], cursor, __ATOMIC_RELEASE);
     return cursor;
+}
+
+/* Cursor files can contend with journalled background writes on USB.
+ * Never open one while the frame owns the GUI/GFX domains. Publish a fully
+ * decoded immutable allocation from a service thread; built-in shapes keep
+ * the pointer usable while a slow or missing file is being resolved. */
+#ifdef BLES_VISION_SERVICE
+static uint8_t g_cursor_requested[GUI_CURSOR_COUNT];
+static uint32_t g_cursor_load_generation, g_cursor_seen_generation;
+static void compositor_cursor_loader(void *unused) {
+    (void)unused;
+    while (!bk_proc_exit_requested()) {
+        for (uint32_t i = 0; i < GUI_CURSOR_COUNT; ++i) {
+            if (__atomic_exchange_n(&g_cursor_requested[i], 0, __ATOMIC_ACQ_REL) &&
+                !g_system_cursor_attempted[i] &&
+                compositor_load_system_cursor((gui_cursor_style_t)i))
+                __atomic_add_fetch(&g_cursor_load_generation, 1U, __ATOMIC_RELEASE);
+        }
+        bk_sys_sleep_ms(20U);
+    }
+}
+void gui_compositor_start_cursor_loader(void) {
+    static bool started;
+    if (started) return;
+    started = true;
+    if (bk_proc_spawn_thread("cursor-loader", compositor_cursor_loader, NULL) < 0)
+        kprintf("[VISION:CURSOR] loader unavailable; using built-in cursors\n");
+}
+#endif
+
+static const system_cursor_t *compositor_system_cursor(gui_cursor_style_t style) {
+    if (style >= GUI_CURSOR_COUNT) style = GUI_CURSOR_ARROW;
+#ifdef BLES_VISION_SERVICE
+    __atomic_store_n(&g_cursor_requested[(uint32_t)style], 1U, __ATOMIC_RELEASE);
+    return __atomic_load_n(&g_system_cursors[(uint32_t)style], __ATOMIC_ACQUIRE);
+#else
+    return compositor_load_system_cursor(style);
+#endif
 }
 
 static bool g_cursor_busy_was_active;
@@ -294,6 +336,11 @@ static gui_cursor_style_t compositor_cursor_style(const gui_desktop_t *desktop) 
 bool gui_compositor_tick_cursor(gui_desktop_t *desktop, uint32_t now_tick) {
     bool busy = compositor_busy(desktop);
     bool changed = busy != g_cursor_busy_was_active;
+#ifdef BLES_VISION_SERVICE
+    uint32_t loaded = __atomic_load_n(&g_cursor_load_generation, __ATOMIC_ACQUIRE);
+    changed |= loaded != g_cursor_seen_generation;
+    g_cursor_seen_generation = loaded;
+#endif
     g_cursor_busy_was_active = busy;
     if (!desktop || compositor_custom_cursor(desktop)) return false;
     system_cursor_t *cursor = (system_cursor_t *)compositor_system_cursor(
@@ -310,7 +357,7 @@ bool gui_compositor_tick_cursor(gui_desktop_t *desktop, uint32_t now_tick) {
     }
     if (changed) {
         /* Include the previous hotspot and trail, without repainting the desktop. */
-        gui_desktop_invalidate_rect(desktop, (gui_rect_t){
+        gui_desktop_invalidate_overlay_rect(desktop, (gui_rect_t){
             desktop->mouse_x - GUI_CURSOR_WIDTH, desktop->mouse_y - GUI_CURSOR_HEIGHT,
             GUI_CURSOR_WIDTH * 2, GUI_CURSOR_HEIGHT * 2});
     }
@@ -344,7 +391,8 @@ static bool compositor_prepare_hardware_cursor(
     if (bk_input_preference_get(BK_INPUT_CURSOR_SCHEME) || !desktop || compositor_custom_cursor(desktop) ||
         compositor_cursor_style(desktop) != GUI_CURSOR_ARROW || !info ||
         (info->mode != GFX_MODE_ATI_RAGE128 &&
-         info->mode != GFX_MODE_VIRTIO_GPU)) {
+         info->mode != GFX_MODE_VIRTIO_GPU &&
+         info->mode != GFX_MODE_INTEL_GMA9XX)) {
         return false;
     }
 
@@ -389,7 +437,8 @@ bool gui_compositor_move_hardware_cursor(gui_desktop_t *desktop) {
     if (!desktop || desktop->cursor_trail_enabled || compositor_custom_cursor(desktop) ||
         compositor_cursor_style(desktop) != GUI_CURSOR_ARROW || !info ||
         (info->mode != GFX_MODE_ATI_RAGE128 &&
-         info->mode != GFX_MODE_VIRTIO_GPU) ||
+         info->mode != GFX_MODE_VIRTIO_GPU &&
+         info->mode != GFX_MODE_INTEL_GMA9XX) ||
         !g_hardware_cursor_ready ||
         g_hardware_cursor_generation != gfx_driver_generation()) {
         return false;
@@ -482,6 +531,52 @@ static bool compositor_content_dirty_rect(gui_desktop_t *desktop,
     if (!gui_rect_intersect(screen, dirty, &clipped)) return false;
     *out = clipped;
     return true;
+}
+
+/* Shell callbacks must see the union once: they publish a single clip.
+ * Once those caches are ready, compose disjoint damage without filling the
+ * gaps. GPU scene rebuilding and cursor trails retain their full-frame path. */
+static uint8_t compositor_content_regions(gui_desktop_t *desktop,
+                                          gui_rect_t fallback,
+                                          gui_rect_t *regions) {
+    uint8_t count = 0;
+    if (!desktop->paint_valid || desktop->cursor_trail_enabled ||
+        desktop->error_visible || gui_gpu_compositor_needed(desktop)) goto single;
+    for (gui_program_t *p = desktop->first_program; p; p = p->next)
+        if (p->paint && (!p->paint_ready || p->paint_requested || p->paint_pending))
+            goto single;
+    uint32_t flags = kspin_lock_irqsave(&desktop->damage_lock);
+    if (desktop->dirty_valid) {
+        if (!desktop->damage_count) {
+            kspin_unlock_irqrestore(&desktop->damage_lock, flags);
+            goto single;
+        }
+        for (uint8_t i = 0; i < desktop->damage_count; i++)
+            gui_damage_add(regions, &count, desktop->damage_rects[i]);
+    }
+    kspin_unlock_irqrestore(&desktop->damage_lock, flags);
+    gui_rect_t screen = {0, 0, desktop->surface.width, desktop->surface.height};
+    for (gui_window_t *w = desktop->first_window; w; w = w->next) {
+        gui_rect_t clipped;
+        if (!w->dirty) continue;
+        if (w->paint_bounds_valid && gui_rect_intersect(screen, w->paint_bounds, &clipped))
+            gui_damage_add(regions, &count, clipped);
+        if (w->visible && gui_rect_intersect(screen, w->bounds, &clipped))
+            gui_damage_add(regions, &count, clipped);
+    }
+    if (count) return count;
+ single:
+    regions[0] = fallback;
+    return 1;
+}
+
+static void compositor_finish_damage(gui_desktop_t *desktop, uint32_t generation) {
+    uint32_t flags = kspin_lock_irqsave(&desktop->damage_lock);
+    if (desktop->dirty_generation == generation) {
+        desktop->dirty_valid = false;
+        desktop->damage_count = 0;
+    }
+    kspin_unlock_irqrestore(&desktop->damage_lock, flags);
 }
 
 static void compositor_finish_windows(gui_desktop_t *desktop) {
@@ -921,6 +1016,77 @@ static void cursor_restore_background(gui_desktop_t *desktop) {
     }
 }
 
+/* The opaque, topmost-window case is the classic 2D window-manager path:
+ * copy the already displayed pixels in VRAM, keep the RAM mirror coherent,
+ * and repaint only the uncovered strips. Never copy obscured/menu pixels. */
+bool gui_compositor_move_window_2d(gui_desktop_t *desktop,gui_window_t *window,
+                                    gui_rect_t bounds) {
+    if(!desktop || !window || desktop->last_window!=window ||
+       desktop->drag_window!=window || !desktop->paint_valid || desktop->dirty_valid ||
+       desktop->error_visible || desktop->cursor_trail_enabled ||
+       desktop->drag_outline_visible || desktop->minimize_animation_active ||
+       gui_gfx_output_depth() || gui_gpu_compositor_needed(desktop) ||
+       !desktop->surface.pixels || !window->visible || window->minimized ||
+       window->dirty || window->content_pending || window->content_repaint ||
+       window->streaming_content || window->gpu_view_visible ||
+       !window->paint_bounds_valid || bounds.w!=window->bounds.w ||
+       bounds.h!=window->bounds.h)return false;
+    uint32_t caps=gfx_driver_capabilities();
+    if((caps&(GFX_CAP_PRESENT_BUFFER|GFX_CAP_BITBLT_COPY_HW))!=
+             (GFX_CAP_PRESENT_BUFFER|GFX_CAP_BITBLT_COPY_HW))return false;
+    gui_rect_t old=window->bounds,screen={0,0,desktop->surface.width,desktop->surface.height},cut;
+    if(old.w<=0 || old.h<=0 || old.x<0 || old.y<0 || bounds.x<0 || bounds.y<0 ||
+       old.x>screen.w-old.w || old.y>screen.h-old.h ||
+       bounds.x>screen.w-bounds.w || bounds.y>screen.h-bounds.h ||
+       window->paint_bounds.x!=old.x || window->paint_bounds.y!=old.y ||
+       window->paint_bounds.w!=old.w || window->paint_bounds.h!=old.h)return false;
+    if(old.x==bounds.x && old.y==bounds.y)return true;
+    for(gui_window_t *w=desktop->first_window;w;w=w->next)
+        if(w->dirty || w->gpu_view_visible || w->open_menu>=0 || w->context_menu.open)return false;
+    for(gui_program_t *p=desktop->first_program;p;p=p->next) {
+        if(!p->paint)continue;
+        if(!p->scene_owner || p->paint_requested || p->paint_pending)return false;
+        uint32_t n=p->paint_overlay_count>12U?12U:p->paint_overlay_count;
+        for(uint32_t i=0;i<n;i++)
+            if(gui_rect_intersect(old,p->paint_overlays[i],&cut) ||
+               gui_rect_intersect(bounds,p->paint_overlays[i],&cut))return false;
+    }
+    if(desktop->cursor_valid) {
+        /* The software pointer must not become part of the copied window. */
+        cursor_restore_background(desktop);
+        gui_gfx_present_rect(&desktop->surface,desktop->cursor_rect);
+        desktop->cursor_valid=false;
+    }
+    uint32_t fence=0;
+    if(!gfx_bitblt(old.x,old.y,bounds.x,bounds.y,old.w,old.h,GFX_ROP_COPY,&fence) ||
+       !gfx_flush() || !gfx_wait_fence(fence))return false;
+    /* Rows and columns have independent overlap directions. Do not read back
+     * VRAM: legacy clients continue to see the correct cached RAM desktop. */
+    for(int i=0;i<old.h;i++) {
+        int row=bounds.y>old.y?old.h-1-i:i;
+        uint32_t *src=desktop->surface.pixels+(uint32_t)(old.y+row)*desktop->surface.pitch+old.x;
+        uint32_t *dst=desktop->surface.pixels+(uint32_t)(bounds.y+row)*desktop->surface.pitch+bounds.x;
+        if(dst>src && dst<src+old.w) {
+            for(int x=old.w;x>0;x--)dst[x-1]=src[x-1];
+        } else if(src>dst && src<dst+old.w) {
+            for(int x=0;x<old.w;x++)dst[x]=src[x];
+        } else kmemcpy(dst,src,(uint32_t)old.w*4U);
+    }
+    window->bounds=bounds;window->paint_bounds=bounds;window->mode_restore_valid=false;
+    gui_rect_t exposed[4];uint8_t count=gui_rect_subtract(old,bounds,exposed);
+    uint32_t pixels=0;
+    for(uint8_t i=0;i<count;i++) {
+        gui_desktop_invalidate_overlay_rect(desktop,exposed[i]);
+        pixels+=gui_damage_area(exposed[i]);
+    }
+    static uint32_t moves,saved_pixels;
+    saved_pixels+=(uint32_t)old.w*old.h;
+    if(++moves==1U || moves%120U==0U)
+        kprintf("[GUI:2D:MOVE] moves=%u vram_pixels=%u exposed_pixels=%u\n",moves,saved_pixels,pixels);
+    gui_request_paint();
+    return true;
+}
+
 static void cursor_save_background(gui_desktop_t *desktop, gui_rect_t rect) {
     if (!desktop || !desktop->surface.pixels) return;
     for (int row = 0; row < rect.h && row < GUI_CURSOR_HEIGHT; row++) {
@@ -979,7 +1145,10 @@ static void compositor_clear_gpu_frame_dirty(gui_desktop_t *desktop) {
 
 void gui_compositor_paint(gui_desktop_t *desktop) {
     gui_rect_t content_rect = {0, 0, 0, 0};
-    gui_rect_t present_rects[3];
+    gui_rect_t present_rects[GUI_PRESENT_RECTS_MAX];
+    gui_rect_t content_regions[GUI_DAMAGE_MAX];
+    uint8_t content_count = 0;
+    uint32_t content_pixels = 0;
     gui_rect_t new_cursor;
     gui_rect_t screen;
     gui_rect_t planned[GUI_CURSOR_TRAIL_MAX + 1];
@@ -1092,7 +1261,10 @@ gpu_cached_failed:
      * conservan el camino de rectángulos sucios existente. */
     if (content_dirty && gui_gpu_compositor_needed(desktop) &&
         gui_gpu_compositor_enabled()) {
-        content_rect = screen;
+        gui_gpu_compositor_set_damage(content_rect);
+        /* Ordinary desktop layers retain pixels outside the damage. GPU
+         * viewports still need the historical complete-layer capture. */
+        if (!gui_gpu_compositor_incremental()) content_rect = screen;
         content_valid = true;
     }
     /* BLESKERNOS_SVGA3D_FULL_FRAME_END */
@@ -1121,31 +1293,28 @@ gpu_cached_failed:
        permite moverlo sin volver a ejecutar todos los pintores de ventanas. */
     cursor_restore_background(desktop);
     dirty_generation = desktop->dirty_generation;
-    if (content_valid) gui_gfx_set_clip(&desktop->surface, content_rect);
+    if (content_valid) {
+        content_count = compositor_content_regions(desktop, content_rect, content_regions);
+        for (uint8_t i = 0; i < content_count; i++)
+            content_pixels += gui_damage_area(content_regions[i]);
+    }
     if (content_valid &&
         (content_dirty || desktop->cursor_trail_enabled)) {
-        /* El deskmanager, primer programa tanto en escritorio como en Setup,
-         * ya repone por completo la region recortada (color o wallpaper).
-         * Limpiar antes duplicaba todas las escrituras del dirty rect. */
-        if (!desktop->first_program)
-            gui_gfx_clear(&desktop->surface, 0x005080B0);
-        {
-            uint64_t perf_compose_started = perfmon_scope_begin();
+        uint64_t perf_compose_started = perfmon_scope_begin();
+        for (uint8_t i = 0; i < content_count; i++) {
+            gui_gfx_set_clip(&desktop->surface, content_regions[i]);
+            if (!desktop->first_program) gui_gfx_clear(&desktop->surface, 0x005080B0);
             gui_desktop_paint_programs(desktop);
             compositor_paint_interaction_overlay(desktop, &desktop->surface);
-            perfmon_scope_end(PERF_SCOPE_GUI_COMPOSE,
-                              perf_compose_started);
+            if (gui_desktop_scene_waiting(desktop)) {
+                perfmon_scope_end(PERF_SCOPE_GUI_COMPOSE, perf_compose_started);
+                gui_gfx_reset_clip(&desktop->surface);
+                return;
+            }
         }
-        /* A Ring-3 scene owner (Vision) is asynchronous.  If it is rebuilding
-         * this dirty region, presenting now would publish the previous scene
-         * and can erase a newly completed application frame.  Leave the last
-         * good scanout untouched; the paint-completion upcall records the exact
-         * clip and wakes the compositor again. */
-        if (gui_desktop_scene_waiting(desktop)) {
-            gui_gfx_reset_clip(&desktop->surface);
-            return;
-        }
+        perfmon_scope_end(PERF_SCOPE_GUI_COMPOSE, perf_compose_started);
     }
+    if (content_valid) gui_gfx_set_clip(&desktop->surface, content_rect);
     compositor_paint_error(desktop, &desktop->surface);
     if (desktop->cursor_trail_enabled && planned_count > 1) {
         for (uint8_t i = 0; i + 1 < planned_count; i++) {
@@ -1179,13 +1348,11 @@ gpu_cached_failed:
         g_gpu_cursor_present_x = desktop->mouse_x;
         g_gpu_cursor_present_y = desktop->mouse_y;
         if (content_valid) compositor_finish_windows(desktop);
-        if (content_valid && desktop->dirty_generation == dirty_generation)
-            desktop->dirty_valid = false;
+        if (content_valid) compositor_finish_damage(desktop, dirty_generation);
         desktop->cursor_valid = false;
         desktop->cursor_paint_count = 0U;
         desktop->paint_valid = true;
-        perfmon_gui_frame(content_valid
-                ? (uint32_t)content_rect.w * (uint32_t)content_rect.h : 0U,
+        perfmon_gui_frame(content_pixels,
             (uint32_t)screen.w * (uint32_t)screen.h,
             content_valid, true, true);
         return;
@@ -1206,11 +1373,12 @@ gpu_cached_failed:
     }
     if (hardware_cursor) {
         if (content_valid && !gpu_presented)
-            present_rects[present_count++] = content_rect;
+            for (uint8_t i = 0; i < content_count; i++)
+                present_rects[present_count++] = content_regions[i];
         /* Presentar una vez el rectángulo restaurado del cursor software
            anterior; luego el puntero vive como overlay del dispositivo. */
         if (old_cursor_valid &&
-            (!content_valid || desktop->cursor_rect.x < content_rect.x ||
+            (content_count > 1 || !content_valid || desktop->cursor_rect.x < content_rect.x ||
              desktop->cursor_rect.y < content_rect.y ||
              desktop->cursor_rect.x + desktop->cursor_rect.w >
                  content_rect.x + content_rect.w ||
@@ -1225,13 +1393,11 @@ gpu_cached_failed:
                               perf_present_started);
         }
         if (content_valid) compositor_finish_windows(desktop);
-        if (content_valid && desktop->dirty_generation == dirty_generation)
-            desktop->dirty_valid = false;
+        if (content_valid) compositor_finish_damage(desktop, dirty_generation);
         desktop->cursor_valid = false;
         desktop->cursor_paint_count = 0U;
         desktop->paint_valid = true;
-        perfmon_gui_frame(content_valid
-                ? (uint32_t)content_rect.w * (uint32_t)content_rect.h : 0U,
+        perfmon_gui_frame(content_pixels,
             (uint32_t)screen.w * (uint32_t)screen.h,
             content_valid, true, gpu_presented);
         return;
@@ -1247,19 +1413,20 @@ gpu_cached_failed:
         new_cursor = cursor_area;
     }
     if (content_valid && !gpu_presented)
-        present_rects[present_count++] = content_rect;
+        for (uint8_t i = 0; i < content_count; i++)
+            present_rects[present_count++] = content_regions[i];
     /* Nunca una el cursor con una región de contenido lejana (por ejemplo el
        reloj del deskbar). Ese bounding box era proporcional a la altura del
        mouse y explicaba por qué arriba se sentía mucho más lento. */
     if (old_cursor_valid &&
-        (!content_valid || desktop->cursor_rect.x < content_rect.x ||
+        (content_count > 1 || !content_valid || desktop->cursor_rect.x < content_rect.x ||
          desktop->cursor_rect.y < content_rect.y ||
          desktop->cursor_rect.x + desktop->cursor_rect.w >
              content_rect.x + content_rect.w ||
          desktop->cursor_rect.y + desktop->cursor_rect.h >
              content_rect.y + content_rect.h))
         present_rects[present_count++] = desktop->cursor_rect;
-    if (!content_valid || new_cursor.x < content_rect.x ||
+    if (content_count > 1 || !content_valid || new_cursor.x < content_rect.x ||
         new_cursor.y < content_rect.y ||
         new_cursor.x + new_cursor.w > content_rect.x + content_rect.w ||
         new_cursor.y + new_cursor.h > content_rect.y + content_rect.h)
@@ -1272,16 +1439,14 @@ gpu_cached_failed:
     if (content_valid) compositor_finish_windows(desktop);
     /* No borre una invalidacion producida por una app Ring 3 mientras este
      * frame se estaba componiendo/presentando. */
-    if (content_valid && desktop->dirty_generation == dirty_generation)
-        desktop->dirty_valid = false;
+    if (content_valid) compositor_finish_damage(desktop, dirty_generation);
     desktop->cursor_rect = new_cursor;
     desktop->cursor_valid = true;
     desktop->cursor_paint_count = planned_count;
     for (uint8_t i = 0; i < planned_count; i++)
         desktop->cursor_paint_rects[i] = planned[i];
     desktop->paint_valid = true;
-    perfmon_gui_frame(content_valid
-            ? (uint32_t)content_rect.w * (uint32_t)content_rect.h : 0U,
+    perfmon_gui_frame(content_pixels,
         (uint32_t)screen.w * (uint32_t)screen.h,
         content_valid, false, gpu_presented);
 }

@@ -24,7 +24,7 @@ typedef struct heap_block {
 } heap_block_t;
 static heap_block_t *heap_head,*heap_exec_reservation;
 static uint32_t heap_start_address,heap_end_address,current_pid=7;
-static void *fake_cache;
+static void *fake_cache,*fake_bfs_cache;
 static uint32_t mm_lock(void) {return 0;}
 static void mm_unlock(uint32_t flags) {(void)flags;}
 static uint32_t task_current_process_id(void) {return current_pid;}
@@ -35,6 +35,7 @@ static void mm_dump_locked(void) {}
 #define kmemcpy memcpy
 extern uint32_t bk_graphics_cache_reclaim(void) __attribute__((weak));
 extern uint32_t gui_content_staging_reclaim(void) __attribute__((weak));
+extern uint32_t bfs4_cache_reclaim(size_t) __attribute__((weak));
 void kfree(void *);
 void *krealloc(void *,size_t);
 bool mm_set_allocation_owner(void *,uint32_t);
@@ -44,6 +45,12 @@ uint32_t bk_graphics_cache_reclaim(void) {
  if(!fake_cache)return 0;
  uint32_t size=mm_allocation_size(fake_cache);
  void *p=fake_cache;fake_cache=NULL;kfree(p);return size;
+}
+uint32_t bfs4_cache_reclaim(size_t needed) {
+ if(!fake_bfs_cache)return 0;
+ assert(needed==300U*1024U && !fake_cache);
+ assert(krealloc(fake_bfs_cache,128U*1024U)==fake_bfs_cache);
+ return 572U*1024U;
 }
 static void reset(void) {
  memset(address_pins,0,sizeof(address_pins));
@@ -64,6 +71,12 @@ int main(void) {
  void *pressure=kmalloc(256*1024);assert(pressure&&!fake_cache);
  for(unsigned i=0;i<100*1024;i++)assert(((unsigned char*)live)[i]==0x7b);
  kfree(live);kfree(pressure);valid();reset();
+ fake_cache=kmalloc(100*1024);fake_bfs_cache=kmalloc(700*1024);live=kmalloc(100*1024);
+ assert(fake_cache && fake_bfs_cache && live);
+ pressure=kmalloc(300*1024);assert(pressure && !fake_cache);
+ assert(mm_allocation_size(fake_bfs_cache)==128*1024);
+ kfree(live);kfree(pressure);kfree(fake_bfs_cache);fake_bfs_cache=NULL;
+ valid();reset();
  unsigned char *a=kmalloc(700*1024);assert(a);memset(a,0x5a,700*1024);
  assert(krealloc(a,900*1024)==a); /* old + new cannot fit */
  for(unsigned i=0;i<700*1024;i++)assert(a[i]==0x5a);

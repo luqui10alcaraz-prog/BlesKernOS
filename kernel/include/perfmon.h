@@ -3,6 +3,8 @@
 
 #include "types.h"
 
+#include "../../sdk/include/bleskernos_benchmark.h"
+
 /* Perfilador de bajo costo para diagnostico en hardware real. Los tiempos se
  * miden con TSC cuando la CPU lo anuncia; los contadores siguen funcionando
  * en CPUs sin TSC. Los reportes periodicos salen por el flujo normal de COM1. */
@@ -90,6 +92,11 @@ typedef struct {
     uint32_t irq_total;
     uint32_t irq[PERFMON_IRQ_COUNT];
     perfmon_io_snapshot_t io[PERFMON_IO_TYPE_COUNT];
+    /* Internal diagnostics follow the stable public SDK prefix. */
+    uint32_t block_lock_us;
+    uint32_t wineserver_cpu_ticks;
+    uint32_t wineserver_io_calls, wineserver_io_us;
+    uint32_t wineserver_ipc_calls, wineserver_ipc_us;
 } perfmon_snapshot_t;
 
 typedef struct {
@@ -160,6 +167,13 @@ typedef enum {
     PERF_SCOPE_ATI_FIFO_2D,
     PERF_SCOPE_ATI_IDLE_2D,
     PERF_SCOPE_ATI_CACHE_2D,
+    PERF_SCOPE_BENCH_PREP,
+    PERF_SCOPE_GFX_FLUSH,
+    PERF_SCOPE_GFX_RETRACE,
+    PERF_SCOPE_ATI_BITBLT,
+    PERF_SCOPE_BLOCK_LOCK,
+    PERF_SCOPE_WINESERVER_IO,
+    PERF_SCOPE_WINESERVER_IPC,
     PERF_SCOPE_COUNT
 } perf_scope_id_t;
 
@@ -174,6 +188,7 @@ void perfmon_set_interval_seconds(uint32_t seconds);
 uint32_t perfmon_interval_seconds(void);
 
 uint64_t perfmon_scope_begin(void);
+uint64_t perfmon_wineserver_scope_begin(void);
 void perfmon_scope_end(perf_scope_id_t scope, uint64_t started);
 
 /* Optional interval diagnostics: units are bytes, DWORDs or vertices as
@@ -208,5 +223,6 @@ bool perfmon_capture_snapshot(perfmon_snapshot_t *snapshot,
                               bool reset_interval);
 int perfmon_run_benchmark_capture(perfmon_benchmark_result_t *result);
 int perfmon_run_benchmark(void);
+int perfmon_benchmark_detailed(bk_perf_benchmark_detail_t *result, uint32_t size);
 
 #endif

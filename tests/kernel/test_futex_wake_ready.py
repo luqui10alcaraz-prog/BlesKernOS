@@ -18,7 +18,7 @@ code=r'''
 #define TASK_RUNNING 2
 #define BK_EFAULT 14
 typedef struct {uint32_t eax;} registers_t;
-typedef struct {uint32_t futex_key,futex_process,futex_mask;} linux_signals;
+typedef struct {uint32_t futex_key,futex_process,futex_mask;registers_t *futex_return_frame;} linux_signals;
 typedef struct {int state,running_cpu,queued_cpu;uint32_t wake_tick;registers_t *context;linux_signals *linux_signals;} task_t;
 static task_t tasks[TASK_MAX];static registers_t frames[TASK_MAX];static linux_signals signals[TASK_MAX];
 static int g_task_table_lock,queued,locked;static uint32_t rescheduled;static bool smp=true,key_ok=true;
@@ -33,18 +33,21 @@ static void smp_reschedule_mask(uint32_t mask){assert(!locked);rescheduled|=mask
 static void reset(void){
  memset(tasks,0,sizeof tasks);memset(frames,0xff,sizeof frames);queued=0;rescheduled=0;smp=true;key_ok=true;
  for(int i=1;i<TASK_MAX;i++){
-  signals[i]=(linux_signals){100,7,1};
+  signals[i]=(linux_signals){100,7,1,&frames[i]};
   tasks[i]=(task_t){TASK_SLEEPING,-1,-1,999,&frames[i],&signals[i]};
  }
 }
 int main(void){
  reset();tasks[2].running_cpu=1;tasks[3].running_cpu=-2; // live/handoff stacks
+ registers_t nested_kernel_frame={.eax=42};
+ tasks[2].context=&nested_kernel_frame;
  tasks[4].queued_cpu=0;signals[5].futex_mask=2;signals[6].futex_process=8;signals[7].futex_key=101;
  assert(task_linux_futex_wake(100,8,1,false)==4);
  assert(queued==(1<<1) && rescheduled==2);
  assert(tasks[1].state==TASK_READY && tasks[4].state==TASK_READY);
  assert(tasks[2].state==TASK_SLEEPING && tasks[3].state==TASK_SLEEPING);
  for(int i=1;i<=4;i++)assert(!signals[i].futex_key && frames[i].eax==0 && tasks[i].wake_tick==42);
+ assert(nested_kernel_frame.eax==42);
  for(int i=5;i<TASK_MAX;i++)assert(signals[i].futex_key && tasks[i].wake_tick==999);
  assert(task_linux_futex_wake(100,8,1,false)==0); // no double wake
  reset();assert(task_linux_futex_wake(100,0,1,false)==0 && !queued);
@@ -52,6 +55,9 @@ int main(void){
  reset();smp=false;assert(task_linux_futex_wake(100,1,1,false)==1 && !queued && tasks[1].state==TASK_READY);
  reset();key_ok=false;assert(task_linux_futex_wake(100,1,1,false)==-BK_EFAULT && !queued);
  reset();tasks[1].state=TASK_RUNNING;assert(task_linux_futex_wake(100,1,1,false)==1 && queued==(1<<2));
+ reset();tasks[1].context=&nested_kernel_frame;
+ linux_wake_locked(&tasks[1],-4);
+ assert(!signals[1].futex_key && (int32_t)frames[1].eax==-4 && nested_kernel_frame.eax==42);
  puts("PASS FUTEX_WAKE: retired stacks ready immediately; live/handoff stacks retained; masks, scope, limits, UP and repeat wake verified");
 }
 '''

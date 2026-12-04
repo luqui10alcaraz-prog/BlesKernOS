@@ -1,8 +1,8 @@
-# BlesKernOS 0.10 
+# BlesKernOS 0.10
 
-**A hobby operating system for 32-bit x86 computers, built with C, Assembly.**
+**An alpha operating system for 32-bit x86 PCs, written in C and assembly.**
 
-BlesKernOS is an  operating system featuring its own bootloader, kernel, graphical desktop, native applications, device drivers, and compatibility layers.
+BlesKernOS is an experimental operating system featuring its own bootloader, kernel, graphical desktop, native applications, device drivers, and compatibility layers.
 
 Inspired by the desktop operating systems of the 1990s, the project aims to combine a classic computing experience with more advanced operating-system features.
 
@@ -14,24 +14,31 @@ Inspired by the desktop operating systems of the 1990s, the project aims to comb
 
 <img width="1366" alt="BlesKernOS 0.9 Alpha screenshot 2" src="https://github.com/user-attachments/assets/b11d4967-e81b-408b-af15-44dc803e4189" />
 
-<img width="800" height="601" alt="imagen" src="https://github.com/user-attachments/assets/2df3826f-165a-4356-bb1e-f134f7384d7e" />
+<img width="800" height="601" alt="BlesKernOS desktop screenshot" src="https://github.com/user-attachments/assets/2df3826f-165a-4356-bb1e-f134f7384d7e" />
 
 <img width="1366" alt="BlesKernOS 0.9 Alpha screenshot 4" src="https://github.com/user-attachments/assets/0966cb7a-3698-4d9f-8c7a-e385f7ca6980" />
 
 ## What's new in 0.10?
 
-Version 0.10 is currently under development, introducing major improvements to graphics acceleration, native libraries, and the desktop environment.
-
-- **3D acceleration:** Expanded Gallium integration, VirtIO/VirGL GPU acceleration, and improvements to Mesa 3.5.
-- **LBS shared libraries:** New native shared-library infrastructure, SDK interfaces, and reusable components for applications.
-- **Desktop:** Improvements to the Vision compositor, window management, rendering, and screensavers.
-- **Jelly Aquarium:** New experimental 3D screensaver featuring animated jellyfish.
-- **Multimedia:** Reorganized native multimedia libraries and improvements to video and image rendering.
-- **Kernel:** Continued improvements to memory handling, IPC, system interfaces, and graphics drivers.
-- **Wine:** Further development of Wine 11 and TinyX graphics integration.
-- **Testing:** Expanded automated tests, graphics diagnostics, and development tools.
-
-This is the first development build of 0.10. Additional features, optimizations, and stability improvements are planned before the final release.
+- **Installer and first boot.** The refreshed setup uses native system fonts,
+  installs from CD packages, and lets you set the computer name, LAN workgroup,
+  and folder-sharing permissions.
+- **Local networking.** Network Neighborhood and the LAN services discover
+  peers and provide access to configured shares. [LAN guide](docs/LAN.md)
+- **Graphics.** Vision tracks changed regions and can use GPU composition on
+  supported adapters. VirtIO/VirGL and Mesa have expanded 3D paths, and Rage 128
+  and Intel 852/855 have legacy acceleration paths with software fallbacks.
+  The Intel driver can switch to compatible BIOS VBE modes from Display
+  Properties on single-CPU systems. [TravelMate 250](docs/platform/travelmate250.md)
+- **Applications and libraries.** Native `.LBS` shared libraries cover common
+  media and graphics services. The desktop includes the experimental Jelly
+  Aquarium screensaver where its rendering backend is available.
+- **Storage and hardware.** BFS4 journal, cache, and read-ahead improvements
+  accompany IDE and USB work for older PCs, including the Acer TravelMate 250
+  and Dell Latitude C600.
+- **Wine 11.** TinyX integration, graphics compatibility, and startup and
+  memory work support selected Win32 applications. Compatibility and
+  performance vary by application. [Wine port](ports/wine/README.md)
 
 ## Features
 
@@ -40,8 +47,8 @@ This is the first development build of 0.10. Additional features, optimizations,
 | Architecture | 32-bit x86 |
 | Kernel | Protected mode, SMP, preemptive scheduling, Ring 3, paging |
 | Desktop | Window manager, taskbar, graphical applications |
-| Storage | ATA/IDE, FAT12/16/32, ISO9660, USB storage |
-| Graphics | VGA/VESA, VMware SVGA-II, VirtIO GPU, ATI Rage 128 |
+| Storage | BFS4, ATA/IDE, AHCI, FAT12/16/32, ISO9660, USB storage |
+| Graphics | VGA/VESA, VMware SVGA-II, VirtIO GPU, ATI Rage 128, Intel 852/855 |
 | 3D | TinyGL, Mesa 3.5, experimental GPU acceleration |
 | Networking | Ethernet, IPv4, HTTP, HTTPS/TLS 1.2 |
 | Audio | Sound Blaster 16, AC'97, PC speaker, MIDI |
@@ -57,7 +64,7 @@ Ports and compatibility projects include NetSurf, Doom-related support, and Wine
 
 ### Windows applications
 
-BlesKernOS 0.10 includes an experimental port of **Wine 11**, running on an i386 Linux-compatible ABI implemented within the operating system.
+BlesKernOS includes an experimental port of **Wine 11**, running on an i386 Linux-compatible ABI implemented within the operating system.
 
 This allows selected Windows applications to run without Windows itself.
 
@@ -69,15 +76,23 @@ More information: [Wine port documentation](ports/wine/README.md).
 
 ### Requirements
 
-- GCC with 32-bit x86 support
-- NASM and Binutils
-- Python 3
-- QEMU
+- Linux or WSL2, with the checkout in a path without spaces
+- GNU Make, GCC/G++ with i386 multilib, NASM, Binutils, and Python 3.12 or later
+- i686 MinGW-w64 GCC and 32-bit X11 runtime libraries for Wine integration
+- Autoconf, Automake, Libtool, X.Org macros and protocol headers for TinyX
+- Ninja, Bison, Flex, pkg-config and Python venv for Gallium
+- `mtools` and `xorriso` for the installer ISO, and QEMU for running it
+
+On Debian or Ubuntu, install `xutils-dev` and `libxtst-dev` for the X.Org
+macros and XTest headers. Enable the
+`i386` architecture if needed and install the 32-bit X11, Xau, Xdmcp, and
+FreeType libraries. See the [graphics port guide](ports/wine/graphics/README.md)
+for the Wine graphics build.
 
 Build the User edition:
 
 ```bash
-make user
+make -j"$(nproc)" user
 ```
 
 Run it in QEMU:
@@ -85,6 +100,17 @@ Run it in QEMU:
 ```bash
 make EDITION=user run
 ```
+
+On Windows, use the native QEMU/WHPX launcher from the repository root:
+
+```powershell
+.\tools\run_windows.cmd
+```
+
+It runs two CPUs with hardware acceleration and a compatible emulated interrupt
+controller. Disk writes are temporary by default; add `-Persistent` to retain
+them. See [Windows/WHPX setup and validation](docs/platform/windows-whpx.md)
+for image selection, SMP options and the diagnosed interrupt-injection failure.
 
 Build the Developer edition:
 
@@ -102,6 +128,12 @@ make EDITION=user run-iso
 ```
 
 For additional build targets and development information, see the [repository guide](docs/README.md).
+
+The default build fetches the versioned Wine runtime and checks its SHA-256.
+To use a locally built runtime, pass `WINE_PACKAGE=/path/to/package`.
+Build outputs go under `build/`. The repository contains the source, runtime
+assets, and build inputs. Installer media, local Wine packages, VM disks,
+and captured test output stay outside the published tree.
 
 ## Project structure
 
@@ -143,3 +175,5 @@ See [NOTICE.md](NOTICE.md), [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md), 
 The project incorporates or draws upon work from Wine, TinyGL, Mesa, BearSSL, DoomGeneric, NetSurf, and other open-source projects and technical references.
 
 ---
+
+**BlesKernOS 0.10 Alpha — an experimental operating system, still evolving.**

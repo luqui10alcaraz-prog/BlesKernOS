@@ -1,5 +1,11 @@
 # Arranque normal de Wine y limpieza de diagnóstico
 
+> Nota de auditoría (2026-11-28): la sección de precarga conserva el diseño
+> anterior. El `kernel_main` actual difiere Wine al primer lanzamiento y
+> `admin_init` deshabilita su arranque automático; el bloqueo de RAM <=128 MiB
+> permanece. Ver [auditoría actual](wine-classic/ARCHITECTURE.md) y
+> [mediciones identificadas por hash](wine-classic/BASELINE.md).
+
 La imagen principal es `build/bleskernos-ata-user.img`. La imagen de prueba
 `build/bleskernos-wine-test.img` inicia WinZip directamente, mediante el
 lanzador normal: ya no inicia el monitor de memoria ni fuerza trazas de DLL.

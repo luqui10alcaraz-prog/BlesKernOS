@@ -14,6 +14,7 @@ code=r'''
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#define kprintf(...) printf(__VA_ARGS__)
 #define PACKED __attribute__((packed))
 #define kmemset memset
 #define kmemcpy memcpy
@@ -22,11 +23,13 @@ code=r'''
 #define DHCP_CLIENT_PORT 68
 #define DHCP_SERVER_PORT 67
 static uint8_t g_mac[6]={2,3,4,5,6,7},g_ip[4],g_mask[4],g_gateway[4],g_dns[4];
-static bool g_configured,g_arp_valid;
+static bool g_configured;
+static void arp_cache_clear(void) {}
 static volatile uint8_t g_dhcp_type,g_dhcp_phase;
 static volatile uint32_t g_dhcp_busy;
 static uint32_t g_dhcp_xid,ticks,discovers,requests;
-static uint8_t g_dhcp_offer[4],g_dhcp_server[4],g_dhcp_mask[4],g_dhcp_gateway[4],g_dhcp_dns[4];
+static uint8_t g_dhcp_offer[4],g_dhcp_server[4],g_dhcp_mask[4],g_dhcp_gateway[4],g_dhcp_dns[4],g_dhcp_dns_secondary[4],secondary[4];
+static bool stack_set_secondary_dns(const uint8_t *p){memcpy(secondary,p,4);return true;}
 static uint32_t pit_get_ticks(void){return ticks;}
 static uint32_t timeout_ticks(uint32_t ms){return ms?ms:1;}
 static bool refresh_device_mac(void){return true;}
@@ -41,10 +44,10 @@ code+=r'''
 static void response(uint8_t type,bool params){
  dhcp_packet_t p={0};p.op=2;p.htype=1;p.hlen=6;p.xid=be32(g_dhcp_xid);
  p.magic=be32(DHCP_MAGIC);memcpy(p.chaddr,g_mac,6);
- const uint8_t ip[4]={192,168,1,45},srv[4]={192,168,1,1},mask[4]={255,255,255,0},dns[4]={192,168,1,9};
+ const uint8_t ip[4]={192,168,1,45},srv[4]={192,168,1,1},mask[4]={255,255,255,0},dns[8]={192,168,1,9,192,168,1,8};
  memcpy(p.yiaddr,ip,4);uint8_t *o=p.options;
  o=dhcp_option(o,53,&type,1);o=dhcp_option(o,54,srv,4);
- if(params){o=dhcp_option(o,1,mask,4);o=dhcp_option(o,3,srv,4);o=dhcp_option(o,6,dns,4);}
+ if(params){o=dhcp_option(o,1,mask,4);o=dhcp_option(o,3,srv,4);o=dhcp_option(o,6,dns,8);}
  *o++=255;dhcp_receive((void *)&p,(uint16_t)(o-(uint8_t *)&p));
 }
 static bool udp_send(const uint8_t *to,uint16_t src,uint16_t dst,const void *data,uint16_t n,bool broadcast){
@@ -63,6 +66,7 @@ int main(void){
  assert(stack_dhcp(6000));assert(discovers==2 && requests==2);
  assert(g_configured && !g_dhcp_phase && !g_dhcp_busy);
  assert(g_ip[3]==45 && g_mask[3]==0 && g_gateway[3]==1 && g_dns[3]==9);
+ assert(secondary[3]==8 && g_dhcp_dns_secondary[3]==8);
  /* Late, malformed and foreign replies cannot erase negotiated metadata. */
  response(2,false);assert(g_dhcp_dns[3]==9);
  g_dhcp_phase=2;response(2,false);assert(g_dhcp_type==5 && g_dhcp_dns[3]==9);
@@ -89,7 +93,7 @@ rtl=r'''
 #define kmemset memset
 #define NET_FRAME_MAX 1600
 '''+ '\n'.join(line for line in r.splitlines() if line.startswith('#define RTL_'))+r'''
-static struct {uint8_t *rx_ring;uint32_t rx_offset,rx_pending_tick,tx_lock;bool rx_pending,running;uint16_t io;uint8_t tx_slot,tx_threshold;uint8_t *tx_buffer[4];} g_rtl;
+static struct {uint8_t *rx_ring;uint32_t rx_offset,rx_pending_tick,tx_lock,rx_stuck,rx_bad,rx_overflow,tx_timeout;bool rx_pending,running;uint16_t io;uint8_t tx_slot,tx_threshold;uint8_t *tx_buffer[4];} g_rtl;
 static bool empty;static unsigned received;static uint16_t capr;
 static uint32_t ticks;
 static uint32_t pit_get_ticks(void){return ticks;}
@@ -114,7 +118,7 @@ int main(void){
  /* In-flight DMA is not corruption and must not reset CAPR. */
  empty=false;g_rtl.rx_offset=0;ring[0]=1;ring[1]=0;ring[2]=0xf0;ring[3]=0xff;
  rtl_receive_poll();assert(received==1 && capr==44 && g_rtl.rx_offset==0);
- ticks=101;rtl_receive_poll();assert(capr==0xfff0 && !g_rtl.rx_pending);
+ ticks=101;rtl_receive_poll();assert(capr==0xfff0 && !g_rtl.rx_pending && g_rtl.rx_stuck==1);
  uint8_t tx[4][1536],frame[14];memset(frame,0x39,sizeof frame);memset(tx,0xff,sizeof tx);
  for(unsigned i=0;i<4;i++)g_rtl.tx_buffer[i]=tx[i];
  g_rtl.running=true;g_rtl.tx_threshold=8;
@@ -122,6 +126,7 @@ int main(void){
  assert(!memcmp(tx[0],frame,14));for(unsigned i=14;i<60;i++)assert(!tx[0][i]);
  transmit_status|=0x4000;assert(rtl_send(frame,sizeof frame) && last_transmit==0x000c003cU);
  assert(g_rtl.tx_slot==2);
+ transmit_status=0;assert(!rtl_send(frame,sizeof frame) && g_rtl.tx_timeout==1);
  puts("PASS production RTL8139 RxNoWrap boundary copy, ring wrap, incomplete/stuck DMA, TX padding and correct/adaptive FIFO threshold bits");
 }
 '''

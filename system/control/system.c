@@ -1,3 +1,4 @@
+#include "../../sdk/include/bleskernos_version.h"
 #include "control_common.h"
 #include "kernel/include/api.h"
 
@@ -6,7 +7,7 @@
 #define SYSTEM_TAB_LEFT          16
 #define SYSTEM_TAB_TOP            6
 #define SYSTEM_TAB_COUNT          6
-#define SYSTEM_BUILD_VERSION    "0.9"
+#define SYSTEM_BUILD_VERSION    BLESKERNOS_VERSION
 #define SYSTEM_LABEL_W          168
 
 #if defined(BLES_ARCH_ARM32_RPI3)

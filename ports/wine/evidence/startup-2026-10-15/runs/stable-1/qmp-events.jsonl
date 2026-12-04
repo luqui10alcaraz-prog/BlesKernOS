@@ -1,3 +1,0 @@
-{"timestamp": {"seconds": 1792075127, "microseconds": 598376}, "event": "STOP"}
-{"timestamp": {"seconds": 1792075127, "microseconds": 632378}, "event": "RESUME"}
-{"timestamp": {"seconds": 1792075127, "microseconds": 830980}, "event": "SHUTDOWN", "data": {"guest": false, "reason": "host-qmp-quit"}}

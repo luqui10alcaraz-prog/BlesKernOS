@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 #define BLES_GFX_LAUNCH_BUSY       0xB110U /* ioctl arg: 0/1; owned by descriptor */
+#define BLES_GFX_WARP_POINTER     0xB111U
+typedef struct { int32_t x, y; } bles_gfx_pointer_t;
 #define BLES_GFX_OPEN             0xB100U
 #define BLES_GFX_PRESENT          0xB101U
 #define BLES_GFX_EVENT            0xB102U
@@ -37,9 +39,13 @@ enum {
     BLES_3D_UPLOAD, BLES_3D_DOWNLOAD, BLES_3D_UPLOAD_MIP,
     BLES_3D_UPLOAD_REGION, BLES_3D_DEPTH_UPLOAD, BLES_3D_DEPTH_DOWNLOAD,
     BLES_3D_BEGIN, BLES_3D_DRAW, BLES_3D_END, BLES_3D_WAIT,
-    BLES_3D_PRESENT /* p[0]: owned color target; native GPU window required */
+    BLES_3D_PRESENT, /* p[0]: owned color target; native GPU window required */
+    BLES_3D_DRAW_DUAL /* p: target, tex0, tex1, user vertices, count, flags0, flags1, fence out */
 };
 typedef struct { uint32_t op, p[12]; } bles_gfx_3d_t;
+/* CAPS p[1]: transport extensions, independent of GPU capabilities. */
+#define BLES_3D_TRANSPORT_DUAL (1U << 0)
+#define BLES_3D_DUAL_MAX_VERTICES 2304U
 
 #define BLES_GFX_SURFACE_FIXED    0x00000001U
 #define BLES_GFX_SURFACE_DIALOG   0x00000002U

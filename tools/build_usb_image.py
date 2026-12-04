@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import sys
+import struct
 from pathlib import Path
+from bfs4_journal import header, require_checkpoint, crc, START as JOURNAL_START
 
 SECTOR_SIZE = 512
 PARTITION_START_LBA = 2048
@@ -34,6 +36,13 @@ def main():
     with part_path.open('rb') as source:
         source.seek(4096 * SECTOR_SIZE)
         bfs4 = source.read(4) == b"BFS4"
+        checkpoint = None
+        if bfs4:
+            # A previously booted partition contains absolute device geometry
+            # in its journal headers. Only an inactive checkpoint can be moved;
+            # active undo records still refer to the original sector numbers.
+            require_checkpoint(source)
+            checkpoint = header(source)
     part_size = part_path.stat().st_size
     mbr = bytearray(mbr_path.read_bytes())
     if len(mbr) != SECTOR_SIZE:
@@ -67,6 +76,16 @@ def main():
             else:
                 output.seek(len(chunk), 1)
     with out_path.open('r+b') as output:
+        if checkpoint:
+            raw = bytearray(checkpoint[1])
+            struct.pack_into('<II', raw, 20,
+                             PARTITION_START_LBA + 4096, total_sectors)
+            struct.pack_into('<I', raw, 508, crc(raw[:508]))
+            # Publish the same relocated checkpoint in both banks. An older
+            # active header must not survive as a fallback with stale targets.
+            for bank in range(2):
+                output.seek((PARTITION_START_LBA + JOURNAL_START + bank) * SECTOR_SIZE)
+                output.write(raw)
         output.seek(part_offset + 50)
         backup_boot_sector = 0 if bfs4 else int.from_bytes(output.read(2), 'little')
         for sector in (PARTITION_START_LBA, *([PARTITION_START_LBA + backup_boot_sector] if backup_boot_sector else [])):

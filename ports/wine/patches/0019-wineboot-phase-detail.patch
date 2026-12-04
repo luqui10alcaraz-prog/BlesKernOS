@@ -1,0 +1,96 @@
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -877,14 +877,18 @@
+                          KEY_ALL_ACCESS, NULL, &hkey, NULL ))
+         return;
+ 
++    TRACE_(wine_startup)("wineboot AppData path\n");
+     hr = SHGetFolderPathW( NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
++    TRACE_(wine_startup)("wineboot AppData path done\n");
+     if (SUCCEEDED(hr)) set_reg_value( hkey, L"APPDATA", path );
+ 
+     set_reg_value( hkey, L"CLIENTNAME", L"Console" );
+ 
+     /* Write the profile path's drive letter and directory components into
+      * HOMEDRIVE and HOMEPATH respectively. */
++    TRACE_(wine_startup)("wineboot profile path\n");
+     hr = SHGetFolderPathW( NULL, CSIDL_PROFILE | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
++    TRACE_(wine_startup)("wineboot profile path done\n");
+     if (SUCCEEDED(hr))
+     {
+         set_reg_value( hkey, L"USERPROFILE", path );
+@@ -898,10 +902,13 @@
+ 
+     set_reg_value( hkey, L"HOMESHARE", L"" );
+ 
++    TRACE_(wine_startup)("wineboot LocalAppData path\n");
+     hr = SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
++    TRACE_(wine_startup)("wineboot LocalAppData path done\n");
+     if (SUCCEEDED(hr))
+         set_reg_value( hkey, L"LOCALAPPDATA", path );
+ 
++    TRACE_(wine_startup)("wineboot publish computer environment\n");
+     size = ARRAY_SIZE(computername) - 2;
+     if (GetComputerNameW(&computername[2], &size))
+     {
+@@ -1021,6 +1028,7 @@
+         add_known_dll( &dlls, value );
+     }
+ 
++    TRACE_(wine_startup)("wineboot KnownDLLs registry read\n");
+     for (int i = 0; machines[i].Machine; i++)
+     {
+         WORD machine = machines[i].Native ? IMAGE_FILE_MACHINE_TARGET_HOST : machines[i].Machine;
+@@ -1453,6 +1461,7 @@
+     wait_handles[0] = CreateEventW(NULL, TRUE, FALSE, svcctl_started_event);
+     wait_handles[1] = pi.hProcess;
+ 
++    TRACE_(wine_startup)("wineboot SCM wait begins\n");
+     /* wait for the event to become available or the process to exit */
+     if ((WaitForMultipleObjects(2, wait_handles, FALSE, INFINITE)) == WAIT_OBJECT_0 + 1)
+     {
+@@ -1899,13 +1908,20 @@
+ 
+     TRACE_(wine_startup)("wineboot environment begin\n");
+     create_user_shared_data();
++    TRACE_(wine_startup)("wineboot hardware registry\n");
+     create_hardware_registry_keys();
++    TRACE_(wine_startup)("wineboot dynamic registry\n");
+     create_dynamic_registry_keys();
++    TRACE_(wine_startup)("wineboot computer name registry\n");
+     create_computer_name_keys();
++    TRACE_(wine_startup)("wineboot WinInit\n");
+     wininit();
++    TRACE_(wine_startup)("wineboot pending renames\n");
+     pendingRename();
+ 
++    TRACE_(wine_startup)("wineboot Windows file protection\n");
+     ProcessWindowsFileProtection();
++    TRACE_(wine_startup)("wineboot RunServicesOnce\n");
+     ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunServicesOnce", TRUE, FALSE );
+ 
+     if (init || (kill && !restart))
+@@ -1914,9 +1930,11 @@
+         ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunServices", FALSE, FALSE );
+         TRACE_(wine_startup)("wineboot SCM begin\n");
+         start_services_process();
++        TRACE_(wine_startup)("wineboot SCM return\n");
+     }
+     TRACE_(wine_startup)("wineboot prefix check\n");
+     if (init || update) update_wineprefix( update );
++    TRACE_(wine_startup)("wineboot prefix update return\n");
+     TRACE_(wine_startup)("wineboot prefix check done\n");
+ 
+     TRACE_(wine_startup)("wineboot volatile environment begin\n");
+@@ -1931,8 +1949,11 @@
+ 
+     if (!init && !restart)
+     {
++        TRACE_(wine_startup)("wineboot machine Run\n");
+         ProcessRunKeys( HKEY_LOCAL_MACHINE, L"Run", FALSE, FALSE );
++        TRACE_(wine_startup)("wineboot user Run\n");
+         ProcessRunKeys( HKEY_CURRENT_USER, L"Run", FALSE, FALSE );
++        TRACE_(wine_startup)("wineboot Startup folder\n");
+         ProcessStartupItems();
+     }
+ 

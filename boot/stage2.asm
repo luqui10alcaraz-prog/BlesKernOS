@@ -37,6 +37,28 @@ VBE_MODEINFO     equ 0x0800     ; Buffer temporal VBE mode info
 VBE_INFO         equ 0x0900     ; Buffer temporal VBE controller info (512 bytes)
 VBE_MAX_PRINTED  equ 18         ; Evita scrollear toda la pantalla si la BIOS lista demasiado
 VBE_DEFAULT_MODE equ 0x103      ; 800x600x8, modo VESA estandar
+; Optional image profile: BIOS sets the requested geometry in real mode.
+; Normal builds retain their 800x600 default and existing depth fallbacks.
+%ifndef VBE_BOOT_WIDTH
+%define VBE_BOOT_WIDTH 800
+%endif
+%ifndef VBE_BOOT_HEIGHT
+%define VBE_BOOT_HEIGHT 600
+%endif
+; Explicit diagnostic profile; ordinary boot retains true color first.
+%ifndef VBE_BOOT_BPP
+%define VBE_BOOT_BPP 32
+%endif
+%if VBE_BOOT_BPP != 8 && VBE_BOOT_BPP != 16 && VBE_BOOT_BPP != 32
+%error Invalid VBE_BOOT_BPP
+%endif
+; Opt-in for OEM native-panel images. Keep old BIOS paths byte-identical.
+%ifndef VBE_OEM_MODELIST
+%define VBE_OEM_MODELIST 0
+%endif
+%if VBE_BOOT_WIDTH < 320 || VBE_BOOT_WIDTH > 2048 || VBE_BOOT_HEIGHT < 200 || VBE_BOOT_HEIGHT > 2048
+%error "invalid BIOS boot geometry"
+%endif
 
 ; Bootinfo extendido para pedir modos VGA desde el kernel.
 ; Magic 'VGA1' en little endian: bytes 56 47 41 31.
@@ -873,9 +895,9 @@ setup_vesa:
     ; En hardware con framebuffer moderno pedir true-color primero. El driver
     ; Rage128 conserva deliberadamente la profundidad VBE para no reprogramar
     ; LVDS/DDA a ciegas; arrancar en 8 bpp lo dejaba atrapado en 256 colores.
-    mov word [vbe_search_width], 800
-    mov word [vbe_search_height], 600
-    mov byte [vbe_search_bpp], 32
+    mov word [vbe_search_width], VBE_BOOT_WIDTH
+    mov word [vbe_search_height], VBE_BOOT_HEIGHT
+    mov byte [vbe_search_bpp], VBE_BOOT_BPP
     call find_vbe_mode_exact
     test ax, ax
     jnz .auto_found
@@ -893,6 +915,23 @@ setup_vesa:
     test ax, ax
     jnz .auto_found
 
+%if VBE_OEM_MODELIST
+    ; Preserve the known working desktop if the OEM BIOS has no native mode.
+    mov word [vbe_search_width], 800
+    mov word [vbe_search_height], 600
+    mov byte [vbe_search_bpp], 32
+    call find_vbe_mode_exact
+    test ax, ax
+    jnz .auto_found
+    mov byte [vbe_search_bpp], 8
+    call find_vbe_mode_exact
+    test ax, ax
+    jnz .auto_found
+    mov byte [vbe_search_bpp], 16
+    call find_vbe_mode_exact
+    test ax, ax
+    jnz .auto_found
+%endif
     ; Fallback de seguridad para BIOS VBE realmente antiguas. Los perfiles de
     ; RAM reducida tambien pueden seleccionar VGA mas tarde deliberadamente.
     mov word [vbe_search_width], 640
@@ -1272,6 +1311,9 @@ find_vbe_mode_exact:
     jmp .find_done
 .not_found:
     xor ax, ax
+%if VBE_OEM_MODELIST
+    call find_vbe_oem_exact
+%endif
 .find_done:
     pop es
     pop di
@@ -1280,6 +1322,124 @@ find_vbe_mode_exact:
     pop cx
     pop bx
     ret
+
+%if VBE_OEM_MODELIST
+; Read the firmware's advertised OEM modes only after the legacy list failed.
+; Bound the walk and real-mode pointer; do not guess OEM mode numbers/timings.
+find_vbe_oem_exact:
+    push bx
+    push cx
+    push dx
+    push esi
+    push di
+    push fs
+    push es
+    xor ax, ax
+    mov es, ax
+    mov fs, ax
+    cld
+    mov di, VBE_INFO
+    mov cx, 256
+    rep stosw
+    mov dword [VBE_INFO], 0x32454256 ; request VBE2, 512-byte controller info
+    pushad
+    push ds
+    push es
+    push fs
+    mov ax, 0x4F00
+    mov di, VBE_INFO
+    int 0x10
+    pop fs
+    pop es
+    pop ds
+    mov [vbe_oem_status], ax
+    popad
+    cmp word [vbe_oem_status], 0x004F
+    jne .missing
+    cmp dword [VBE_INFO], 0x41534556 ; VESA
+    jne .missing
+    cmp word [VBE_INFO + 4], 0x0200
+    jb .missing
+    movzx esi, word [VBE_INFO + 16] ; VideoModePtr segment:offset
+    shl esi, 4
+    movzx eax, word [VBE_INFO + 14]
+    add esi, eax
+    cmp esi, 0x500
+    jb .missing
+    mov bx, 512
+.next:
+    cmp esi, 0xFFFFE
+    ja .missing
+    mov cx, [fs:esi]
+    add esi, 2
+    cmp cx, 0xFFFF
+    je .missing
+    cmp cx, 0x0100
+    jb .skip
+    test cx, 0xFE00
+    jnz .skip
+    pushad
+    push ds
+    push es
+    push fs
+    push cx
+    xor ax, ax
+    mov di, VBE_MODEINFO
+    mov cx, 128
+    rep stosw
+    pop cx
+    mov ax, 0x4F01
+    mov di, VBE_MODEINFO
+    int 0x10
+    pop fs
+    pop es
+    pop ds
+    mov [vbe_oem_status], ax
+    popad
+    cmp word [vbe_oem_status], 0x004F
+    jne .skip
+    mov ax, [VBE_MODEINFO]
+    and ax, 0x0099 ; supported, graphics, color, LFB
+    cmp ax, 0x0099
+    jne .skip
+    cmp byte [VBE_MODEINFO + 24], 1 ; one plane
+    jne .skip
+    mov ax, [VBE_MODEINFO + 18]
+    cmp ax, [vbe_search_width]
+    jne .skip
+    mov ax, [VBE_MODEINFO + 20]
+    cmp ax, [vbe_search_height]
+    jne .skip
+    mov al, [VBE_MODEINFO + 25]
+    cmp al, [vbe_search_bpp]
+    jne .skip
+    cmp al, 8
+    je .packed
+    cmp byte [VBE_MODEINFO + 27], 6
+    jne .skip
+    jmp .found
+.packed:
+    cmp byte [VBE_MODEINFO + 27], 4
+    jne .skip
+.found:
+    mov ax, cx
+    jmp .done
+.skip:
+    dec bx
+    jnz .next
+.missing:
+    xor ax, ax
+.done:
+    pop es
+    pop fs
+    pop di
+    pop esi
+    pop dx
+    pop cx
+    pop bx
+    ret
+vbe_oem_status dw 0
+%endif
 
 vbe_mode_candidates:
     dw VBE_DEFAULT_MODE

@@ -109,3 +109,9 @@ static bool page_io(uint32_t slot, void *page, bool write) {
 bool swap_page_write(uint32_t slot,const void *page){return page_io(slot,(void *)page,true);}
 bool swap_page_read(uint32_t slot,void *page){return page_io(slot,page,false);}
 void swap_stats(swap_stats_t *out){if(!out)return;kmutex_lock(&lock);*out=stats;kmutex_unlock(&lock);}
+bool swap_try_stats(swap_stats_t *out) {
+    if(!out || !kmutex_try_lock(&lock))return false;
+    *out=stats;
+    kmutex_unlock(&lock);
+    return true;
+}

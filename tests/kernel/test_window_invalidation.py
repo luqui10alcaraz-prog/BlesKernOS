@@ -10,9 +10,13 @@ code=r'''
 #include <stdbool.h>
 #include <stdio.h>
 typedef struct {int x,y,w,h;} gui_rect_t;
-typedef struct window {bool dirty,content_repaint,streaming_content,visible,paint_bounds_valid;unsigned content_pid;void *content_paint;gui_rect_t bounds,paint_bounds;struct window *next;} gui_window_t;
+typedef struct window {bool dirty,content_repaint,streaming_content,visible,paint_bounds_valid,content_ready,compact_content;unsigned content_pid;void *content_paint;gui_rect_t bounds,paint_bounds;struct window *next;} gui_window_t;
 typedef struct {gui_window_t *first_window;} gui_desktop_t;
 static unsigned requested;
+static unsigned notified;
+static unsigned gui_vision_owner_pid(void){return 1;}
+static unsigned mm_physical_top(void){return 256U*1024U*1024U;}
+static void vision_ipc_notify_work(void){notified++;}
 static void gui_request_paint(void){requested++;}
 '''+a+c+r'''
 int main(void){
@@ -32,6 +36,11 @@ int main(void){
  w.streaming_content=false;w.content_pid=0;
  bk_gui_window_invalidate(&w);compositor_finish_windows(&d);assert(!w.dirty);
  bk_gui_window_invalidate(NULL);assert(requested==4);
+ /* A published private canvas requests producer work without damaging or
+    presenting the old frame while its replacement is still being painted. */
+ w.content_pid=6;w.content_ready=true;w.content_repaint=false;
+ bk_gui_window_invalidate(&w);compositor_finish_windows(&d);
+ assert(!w.dirty && w.content_repaint && notified==1 && requested==4);
  puts("PASS invalidation survives completion of an older async frame; streaming/synchronous windows keep their completion semantics");
 }
 '''

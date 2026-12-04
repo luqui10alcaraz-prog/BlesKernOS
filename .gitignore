@@ -35,3 +35,17 @@ __pycache__/
 # Conservar documentación de compilación
 !docs/build/
 !docs/build/*.md
+
+# Local VM disks, installer runs and captured validation output
+/Linux/
+/.vscode/
+/ATI_LOG.txt
+/PERFRESULT.TXT
+/fix-gui-gpu-com1.patch
+**/evidence/
+/docs/performance/patches/
+/tests/fixtures/disk-images/*.img
+*.iso
+*.raw
+*.qcow2
+*.vmdk

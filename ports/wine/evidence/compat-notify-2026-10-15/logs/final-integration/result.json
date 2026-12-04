@@ -1,8 +1,0 @@
-{
-  "result": "PASS",
-  "expected_failure": false,
-  "observed_guest_failure": false,
-  "pe_sha256": "ede2261264dc96e3a876c02a740ea69a03399f07498ca401487fdb899be7015c",
-  "native_test": true,
-  "source_kernel_sha256": "9f0ee7b9ffab712c07d2e3739ee35cd858265be49480ec1c6d9c1bce1010f2f6"
-}

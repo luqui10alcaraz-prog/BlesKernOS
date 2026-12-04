@@ -23,6 +23,7 @@
 #include "../include/klock.h"
 #include "../include/bkl_setup.h"
 #include "../include/pic.h"
+#include "../include/acpi_pm.h"
 #include "../include/lpt.h"
 #include "../../programs/programs.h"
 #include "../libc/include/stdio.h"
@@ -150,8 +151,8 @@ void bk_sys_shutdown(void) {
 #if defined(BLES_ARCH_ARM32_RPI3)
     for (;;) __asm__ volatile ("wfe");
 #else
-    /* ACPI poweroff usado por QEMU/Bochs; hardware sin ACPI cae en halt. */
-    pic_outw(0x604U, 0x2000U);
+    if (!acpi_poweroff())
+        kprintf("[POWER] No se pudo solicitar ACPI S5; ya puede apagar el equipo.\n");
     for (;;) __asm__ volatile ("cli; hlt");
 #endif
 }
@@ -187,7 +188,110 @@ bool bk_sys_memory_info(system_memory_info_t *info) {
 }
 
 int bk_file_open(const char *path, uint32_t flags) {
-    return vfs_open(path, flags);
+    int fd=vfs_open(path, flags);
+    if(fd>=0)vfs_remote_note_native_owner(fd,task_current_process_id());
+    return fd;
+}
+int bk_file_open_confined(const char *root, const char *relative, uint32_t flags) {
+    char root_copy[VFS_MAX_PATH],relative_copy[VFS_MAX_PATH];
+    if (!copy_string_from_user(root_copy,sizeof(root_copy),root) ||
+        !copy_string_from_user(relative_copy,sizeof(relative_copy),relative)) return -1;
+    return vfs_open_confined(root_copy,relative_copy,flags);
+}
+bool bk_file_list_dir_confined(const char *root,const char *relative,
+                               vfs_dir_entry_t *entries,uint32_t max_entries,uint32_t *count) {
+    char root_copy[VFS_MAX_PATH],relative_copy[VFS_MAX_PATH];
+    vfs_dir_entry_t *local;
+    uint32_t found=0;
+    if (!entries || !count || !max_entries || max_entries>256U ||
+        !copy_string_from_user(root_copy,sizeof(root_copy),root) ||
+        !copy_string_from_user(relative_copy,sizeof(relative_copy),relative)) return false;
+    local=kmalloc(max_entries*sizeof(*local));
+    if (!local) return false;
+    bool ok=vfs_listdir_confined(root_copy,relative_copy,local,max_entries,&found) &&
+            found<=max_entries && copy_to_user(entries,local,found*sizeof(*local)) &&
+            copy_to_user(count,&found,sizeof(found));
+    kfree(local);
+    return ok;
+}
+bool bk_file_list_dir_page_confined(const char *root,const char *relative,uint32_t start,
+                                    vfs_dir_entry_t *entries,uint32_t capacity,uint32_t *count,bool *more) {
+    char root_copy[VFS_MAX_PATH],relative_copy[VFS_MAX_PATH];
+    uint32_t found=0;bool has_more=false;
+    if(!entries || !count || !more || !capacity || capacity>64U ||
+       !copy_string_from_user(root_copy,sizeof(root_copy),root) ||
+       !copy_string_from_user(relative_copy,sizeof(relative_copy),relative))return false;
+    vfs_dir_entry_t *local=kmalloc(capacity*sizeof(*local));if(!local)return false;
+    bool ok=vfs_listdir_page_confined(root_copy,relative_copy,start,local,capacity,&found,&has_more) &&
+        found<=capacity && copy_to_user(entries,local,found*sizeof(*local)) &&
+        copy_to_user(count,&found,sizeof(found)) && copy_to_user(more,&has_more,sizeof(has_more));
+    kfree(local);return ok;
+}
+bool bk_file_mkdir_confined(const char *root,const char *relative) {
+    char root_copy[VFS_MAX_PATH],relative_copy[VFS_MAX_PATH];
+    return copy_string_from_user(root_copy,sizeof(root_copy),root) &&
+           copy_string_from_user(relative_copy,sizeof(relative_copy),relative) &&
+           vfs_mkdir_confined(root_copy,relative_copy);
+}
+bool bk_file_remove_confined(const char *root,const char *relative) {
+    char root_copy[VFS_MAX_PATH],relative_copy[VFS_MAX_PATH];
+    return copy_string_from_user(root_copy,sizeof(root_copy),root) &&
+           copy_string_from_user(relative_copy,sizeof(relative_copy),relative) &&
+           vfs_remove_confined(root_copy,relative_copy);
+}
+bool bk_file_rename_confined(const char *root,const char *old_relative,const char *new_relative) {
+    char root_copy[VFS_MAX_PATH],old_copy[VFS_MAX_PATH],new_copy[VFS_MAX_PATH];
+    return copy_string_from_user(root_copy,sizeof(root_copy),root) &&
+           copy_string_from_user(old_copy,sizeof(old_copy),old_relative) &&
+           copy_string_from_user(new_copy,sizeof(new_copy),new_relative) &&
+           vfs_rename_confined(root_copy,old_copy,new_copy);
+}
+bool bk_file_finish_confined(const char *root,const char *temporary,const char *destination,
+                              int fd,bool commit) {
+    char root_copy[VFS_MAX_PATH],temp_copy[VFS_MAX_PATH],dest_copy[VFS_MAX_PATH];
+    if(!copy_string_from_user(root_copy,sizeof(root_copy),root) ||
+       !copy_string_from_user(temp_copy,sizeof(temp_copy),temporary) ||
+       (commit && !copy_string_from_user(dest_copy,sizeof(dest_copy),destination)))return false;
+    return vfs_finish_confined(root_copy,temp_copy,commit ? dest_copy : NULL,fd,commit);
+}
+int bk_file_anchor_open(const char *root) {
+    char copy[VFS_MAX_PATH];
+    return copy_string_from_user(copy,sizeof(copy),root) ? vfs_confined_anchor_open(copy) : -1;
+}
+bool bk_file_anchor_retain(int anchor) { return vfs_confined_anchor_retain(anchor); }
+int bk_file_open_anchored(int anchor,const char *relative,uint32_t flags) {
+    char copy[VFS_MAX_PATH];
+    return copy_string_from_user(copy,sizeof(copy),relative) ? vfs_open_anchored(anchor,copy,flags) : -1;
+}
+bool bk_file_list_page_anchored(int anchor,const char *relative,uint32_t start,
+                                vfs_dir_entry_t *entries,uint32_t capacity,uint32_t *count,bool *more) {
+    char copy[VFS_MAX_PATH];uint32_t found=0;bool has_more=false;
+    if(!entries || !count || !more || !capacity || capacity>64U ||
+       !copy_string_from_user(copy,sizeof(copy),relative))return false;
+    vfs_dir_entry_t *local=kmalloc(capacity*sizeof(*local));if(!local)return false;
+    bool ok=vfs_listdir_page_anchored(anchor,copy,start,local,capacity,&found,&has_more) &&
+        found<=capacity && copy_to_user(entries,local,found*sizeof(*local)) &&
+        copy_to_user(count,&found,sizeof(found)) && copy_to_user(more,&has_more,sizeof(has_more));
+    kfree(local);return ok;
+}
+bool bk_file_mkdir_anchored(int anchor,const char *relative) {
+    char copy[VFS_MAX_PATH];
+    return copy_string_from_user(copy,sizeof(copy),relative) && vfs_mkdir_anchored(anchor,copy);
+}
+bool bk_file_remove_anchored(int anchor,const char *relative) {
+    char copy[VFS_MAX_PATH];
+    return copy_string_from_user(copy,sizeof(copy),relative) && vfs_remove_anchored(anchor,copy);
+}
+bool bk_file_rename_anchored(int anchor,const char *from,const char *to) {
+    char a[VFS_MAX_PATH],b[VFS_MAX_PATH];
+    return copy_string_from_user(a,sizeof(a),from) && copy_string_from_user(b,sizeof(b),to) &&
+           vfs_rename_anchored(anchor,a,b);
+}
+bool bk_file_finish_anchored(int anchor,const char *temp,const char *dest,int fd,bool commit) {
+    char a[VFS_MAX_PATH],b[VFS_MAX_PATH];
+    if(!copy_string_from_user(a,sizeof(a),temp) ||
+       (commit && !copy_string_from_user(b,sizeof(b),dest)))return false;
+    return vfs_finish_anchored(anchor,a,commit ? b : NULL,fd,commit);
 }
 
 int bk_file_read(int fd, void *buffer, uint32_t size) {
@@ -211,7 +315,7 @@ int32_t bk_file_size(int fd) {
 }
 
 bool bk_file_close(int fd) {
-    return vfs_close(fd);
+    return vfs_remote_native_close(fd,task_current_process_id());
 }
 
 bool bk_file_read_all(const char *path, void **buffer, uint32_t *size) {
@@ -729,6 +833,19 @@ void bk_gui_window_set_owner(gui_window_t *window, uint32_t pid) {
 
 void bk_gui_window_invalidate(gui_window_t *window) {
     if (!window) return;
+    /* Once an asynchronous client has published its first frame, an explicit
+     * invalidation requests new client pixels; it does not change the cached
+     * pixels currently on screen. Keep chrome/widget damage already recorded
+     * by their setters. Direct low-memory and server-local painters still
+     * need the compositor's synchronous dirty path. */
+    if (window->content_ready && window->content_pid && window->content_paint &&
+        window->content_pid != gui_vision_owner_pid() &&
+        !window->streaming_content &&
+        (window->compact_content || mm_physical_top() > 16U * 1024U * 1024U)) {
+        window->content_repaint = true;
+        vision_ipc_notify_work();
+        return;
+    }
     window->dirty = true;
     /* An asynchronous client's invalidation may arrive after Vision sampled
      * this window but before it clears dirty at frame completion. Keep it
@@ -817,6 +934,20 @@ bool bk_gui_window_set_gpu_viewport(gui_window_t *window,
     return true;
 }
 
+bool bk_gui_window_set_video_viewport(gui_window_t *window,uint32_t source,
+                                     uint16_t width,uint16_t height,gui_rect_t screen_rect) {
+    /* Only the asynchronous Vision client path. Never synchronously publish
+     * from a direct low-memory/server paint callback. */
+    if(!vision_ipc_routes_user() || !window || !window->listed || !source ||
+       window->owner_pid!=task_current_process_id() || !width || !height ||
+       width>2048U || height>2048U || screen_rect.w<=0 || screen_rect.h<=0 ||
+       window->content_staging_slot==-3)return false;
+    bk_vision_request_t request={0};uint32_t result=0;
+    request.operation=VISION_IPC_VIDEO_FRAME;
+    request.window=(uint32_t)(uintptr_t)window;request.bounds=screen_rect;
+    request.values[0]=source;request.values[1]=width;request.values[2]=height;
+    return vision_ipc_call(&request,&result) && result;
+}
 void bk_gui_window_clear_gpu_viewport(gui_window_t *window) {
     if (!window || (window->owner_pid &&
         window->owner_pid != task_current_process_id())) return;
@@ -1227,6 +1358,22 @@ bool bk_gfx_set_mode(uint16_t width, uint16_t height, uint8_t bpp) {
     return gfx_set_display_mode(width, height, bpp);
 }
 
+uint32_t bk_boot_display_modes(bk_boot_display_mode_t *out, uint32_t capacity) {
+    gfx_display_mode_t native[64];
+    bk_boot_display_mode_t modes[32];
+    uint32_t count = 0, used = 0;
+    if (!out || !capacity || !gfx_can_change_mode() ||
+        !gfx_list_all_display_modes(native, 64, &count)) return 0;
+    if (capacity > 32) capacity = 32;
+    for (uint32_t i = 0; i < count && i < 64 && used < capacity; i++) {
+        gfx_display_mode_t *mode = &native[i];
+        if (mode->width < 640 || mode->width > 1280 ||
+            mode->height < 480 || mode->height > 1024) continue;
+        modes[used++] = (bk_boot_display_mode_t){mode->width, mode->height, mode->bpp, 0};
+    }
+    return copy_to_user(out, modes, used * sizeof(*out)) ? used : 0;
+}
+
 void bk_gfx_clear(uint32_t rgb) {
     gfx_clear_rgb(rgb);
 }
@@ -1391,6 +1538,15 @@ void bk_system_sound_resize_end(void) {
 
 bool bk_time_datetime(rtc_datetime_t *datetime) {
     return rtc_get_datetime(datetime);
+}
+
+bool bk_time_can_set_datetime(void) {
+    return rtc_can_set_datetime();
+}
+
+bool bk_time_set_datetime(const rtc_datetime_t *datetime) {
+    rtc_datetime_t value;
+    return copy_from_user(&value, datetime, sizeof(value)) && rtc_set_datetime(&value);
 }
 
 bool bk_datetime_runtime_preferences_get(bk_datetime_preferences_t *prefs) {
@@ -1589,6 +1745,7 @@ int bk_app_run_sync(const char *path, const char *command_line) {
      * Do not identify targets by a guessed process name or task-table slot. */
     bool child_cancel_sent = false;
     do {
+        vga_console_output_drain();
         if (!child_cancel_sent && task_exit_requested()) {
             child_cancel_sent = true;
             bool requested = task_request_exit_process(pid, 0);
@@ -1598,6 +1755,7 @@ int bk_app_run_sync(const char *path, const char *command_line) {
         waited = task_waitpid(pid, &status);
         if (waited == 0) task_yield();
     } while (waited == 0);
+    vga_console_output_drain();
     if (waited <= 0) return -1;
     if (program_is_win32_executable(path))
         return (status & 0x7f) ? 128 + (status & 0x7f) : (status >> 8) & 0xff;

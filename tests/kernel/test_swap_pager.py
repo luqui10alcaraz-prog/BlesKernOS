@@ -18,7 +18,13 @@ code=r'''
 typedef uint32_t (*paging_range_skip_t)(void *,uint32_t,uint32_t);
 typedef int kmutex_t;
 #define KMUTEX_INITIALIZER 0
-#define kmemset memset
+static bool observe_page_clears;
+static unsigned observed_page_clears;
+static void *test_kmemset(void *p,int c,size_t n){
+ if(observe_page_clears && !c && n==4096)observed_page_clears++;
+ return memset(p,c,n);
+}
+#define kmemset test_kmemset
 #define kmemcpy memcpy
 #define kmemcmp memcmp
 #define kprintf(...) ((void)0)
@@ -31,10 +37,13 @@ static bool mm_set_allocation_owner(void *p,uint32_t pid){assert(p && !pid);retu
 static bool mm_set_allocation_subsystem(void *p,uint8_t subsystem){assert(p && subsystem==MM_SUBSYSTEM_VM);return true;}
 static void kmutex_lock(kmutex_t *p){(void)p;}
 static void kmutex_unlock(kmutex_t *p){(void)p;}
+static bool refuse_snapshot_lock;
+static bool kmutex_try_lock(kmutex_t *p){(void)p;return !refuse_snapshot_lock;}
 #define TASK_MAX 128
 #define BLOCK_DEVICE_ATA 1
 static uint8_t disk[129*4096],main_disk[512];
 static bool disk_error,tlb_error;
+static uint32_t tlb_error_address;
 static uint32_t disk_writes;
 typedef struct {int unused;} fat_fs_t;
 typedef struct {uint32_t type,base_lba,sector_count,sector_size;bool read_only;void *write;char name[8];} block_device_t;
@@ -84,7 +93,7 @@ static bool paging_pager_reserve(uint32_t pid,uint32_t hint,uint32_t len,bool ac
 }
 static uint32_t paging_pager_entry(uint32_t pid,uint32_t va){return entries[pid][(va-0x60000000)/4096];}
 static bool paging_pager_replace(uint32_t pid,uint32_t va,uint32_t frame,bool present){
- if(!present&&tlb_error)return false;
+ if(!present && (tlb_error || va==tlb_error_address))return false;
  uint32_t *e=&entries[pid][(va-0x60000000)/4096];assert(*e&0x100);
  uint32_t access=*e&0xe06U;
  if(access&0x800U)access=(access&~0x800U)|2U;
@@ -152,13 +161,32 @@ int main(void){
  memset(main_disk,0xa5,sizeof(main_disk));header();disk[508]^=1;
  swap_init();assert(!stats.enabled&&!disk_writes);disk[508]^=1;
  swap_init();assert(stats.enabled&&stats.slots==128);
+ swap_stats_t swap_sample;pager_diag_t pager_sample;
+ assert(swap_try_stats(&swap_sample)&&swap_sample.enabled&&swap_sample.slots==128);
+ assert(pager_diag_try_snapshot(&pager_sample)&&!pager_sample.faults);
+ refuse_snapshot_lock=true;
+ assert(!swap_try_stats(&swap_sample)&&!pager_diag_try_snapshot(&pager_sample));
+ refuse_snapshot_lock=false;
  uint32_t slots[128];for(unsigned i=0;i<128;i++){slots[i]=swap_slot_alloc();assert(slots[i]);}
  assert(!swap_slot_alloc()&&!swap_enable(false));
  for(unsigned i=0;i<128;i++)swap_slot_free(slots[i]);assert(!stats.used);
  for(unsigned i=0;i<sizeof(main_disk);i++)assert(main_disk[i]==0xa5);
  uint32_t va;assert(pager_map(1,0,64*4096,3,false,&va,NULL,NULL));
- for(unsigned i=0;i<64;i++)fill(1,va+i*4096,(uint8_t)i);
+ observe_page_clears=true;assert(pager_fault(1,va,true));observe_page_clears=false;
+ assert(!observed_page_clears);verify(1,va,0);
+ bool saw_recycled_clear=false;
+ for(unsigned i=0;i<64;i++){
+  observed_page_clears=0;observe_page_clears=true;
+  assert(pager_fault(1,va+i*4096,true));observe_page_clears=false;
+  if(observed_page_clears)saw_recycled_clear=true;
+  verify(1,va+i*4096,0);fill(1,va+i*4096,(uint8_t)i);
+ }
+ assert(saw_recycled_clear);
  assert(stats.used&&evictions&&disk_writes);
+ /* Reclaim before entering page-table paths; all swapped contents survive. */
+ assert(!pager_ensure_free_frames(49));
+ assert(pager_ensure_free_frames(20));
+ assert(mm_vm_frame_free_pages()>=20);
  uint32_t frame_count=mm_vm_frame_free_pages();
  assert(!pager_swapoff()&&stats.enabled);assert(mm_vm_frame_free_pages()<=frame_count);
  for(unsigned i=0;i<64;i++)verify(1,va+i*4096,(uint8_t)i);
@@ -267,7 +295,7 @@ int main(void){
  /* No file data is read eagerly. Two supervisor pages hold the region
     and file-source metadata; neither is an allocation in the user heap. */
  assert(!inode.reads && mm_vm_frame_free_pages()==45 && !heap_nodes);
- assert(regions->metadata_pages && file_sources);
+ assert(regions->metadata_pages == (BLESK_WINE_PAGER_COMPACT ? 0U : 1U) && file_sources);
  assert(pager_fault(1,va,false));
  uint32_t file_frame=find(1,va)->source_frame;
  assert(file_frame && !find(1,va)->frame && inode.reads==1);
@@ -294,6 +322,30 @@ int main(void){
  assert(pager_fault(1,va+4096,false));assert(pager_fault(1,va+8192,false));
  uint8_t *tail=(uint8_t *)(uintptr_t)find(1,va+8192)->source_frame;
  assert(tail[76]=='F' && tail[77]==0 && tail[4095]==0);
+ /* A different virtual address and file offset must resolve to the same
+    clean frame. Failed invalidation of its older alias rolls back the newer
+    one, and successful reclaim preserves the adjacent tail page. */
+ uint32_t alias;
+ kernel_domains_enter(KDOMAIN_VFS);
+ inode.references++;
+ assert(pager_map_file(2,va+0x10000,4096,1,true,&alias,NULL,NULL,&inode,4096));
+ kernel_domains_exit(KDOMAIN_VFS);
+ assert(pager_fault(2,alias,false));
+ uint32_t second_frame=find(1,va+4096)->source_frame;
+ assert(second_frame==find(2,alias)->source_frame);
+ assert(pager_pin(1,va,4096,false));
+ assert(pager_pin(1,va+8192,4096,false));
+ tlb_error_address=va+4096;
+ assert(!reclaim_clean(&clean_victim));
+ tlb_error_address=0;
+ assert(paging_pager_entry(2,alias)&1U);
+ assert(reclaim_clean(&clean_victim) && clean_victim==second_frame);
+ assert(!find(1,va+4096)->source_frame && !find(2,alias)->source_frame);
+ assert(!(paging_pager_entry(2,alias)&1U) && tail[76]=='F');
+ mm_vm_frame_free(clean_victim,1);
+ pager_unpin(1,va,4096);
+ pager_unpin(1,va+8192,4096);
+ assert(pager_unmap(2,alias,4096));
  uint32_t shared_backing;assert(mm_vm_frame_alloc(3,&shared_backing));
  memcpy((void *)(uintptr_t)shared_backing,inode.data,inode.size);
  vfs_shared_mapping_t shared={shared_backing,3*4096,inode.size,1};
@@ -330,7 +382,7 @@ int main(void){
  assert(pager_unmap(1,va,2*4096));pager_destroy(1);assert(!short_inode.references && !file_sources && !heap_nodes && mm_vm_frame_free_pages()==47);
  fail_metadata_heap=true;
  assert(pager_map(1,0,4096,3,false,&va,NULL,NULL));
- assert(regions->metadata_pages && !heap_nodes);
+ assert(regions->metadata_pages == (BLESK_WINE_PAGER_COMPACT ? 0U : 1U) && !heap_nodes);
  fill(1,va,0x35);assert(pager_unmap(1,va,4096));pager_destroy(1);
  fail_metadata_heap=false;
  assert(!heap_nodes && mm_vm_frame_free_pages()==47);
@@ -350,16 +402,90 @@ int main(void){
  assert(pager_map(1,0,32*4096,3,false,&va,NULL,NULL));
  for(unsigned i=0;i<32;i++)fill(1,va+i*4096,i);
  assert(mm_vm_frame_free_pages()==16);
- void *metadata=resident_alloc(8*4096);assert(metadata && !heap_nodes);
+ uint32_t metadata=0;assert(pager_metadata_alloc(8,&metadata) && !heap_nodes);
  assert(mm_vm_frame_free_pages()>=16);
  verify(1,va,0);verify(1,va+31*4096,31);
- resident_free(metadata,8*4096);
+ mm_vm_frame_free(metadata,8);
  assert(pager_unmap(1,va,32*4096));pager_destroy(1);
  assert(!heap_nodes && mm_vm_frame_free_pages()==47 && !stats.used);
+ /* Reuse a freed slot without leaving data or a reclaimer-owned spare page. */
+ pager_file_slot_t *cells[PAGER_FILE_SLOTS+2];
+ for(unsigned i=0;i<PAGER_FILE_SLOTS+2;i++) {
+  cells[i]=file_metadata_alloc();assert(cells[i]);
+ }
+ assert(mm_vm_frame_free_pages()==45);
+ cells[PAGER_FILE_SLOTS]->chunk.frames[0]=123;
+ file_metadata_free(cells[PAGER_FILE_SLOTS]);
+ assert(file_metadata_alloc()==cells[PAGER_FILE_SLOTS] && !cells[PAGER_FILE_SLOTS]->chunk.frames[0]);
+ for(unsigned i=0;i<PAGER_FILE_SLOTS+2;i++)file_metadata_free(cells[i]);
+ assert(!file_slabs && mm_vm_frame_free_pages()==47);
+#if BLESK_WINE_PAGER_COMPACT
+ pager_region_t *packed[33];
+ unsigned free_before=mm_vm_frame_free_pages();
+ for(unsigned i=0;i<33;i++) {
+     packed[i]=region_allocate(1U);
+     assert(packed[i] && !packed[i]->metadata_pages);
+     packed[i]->pages[0].pins=i+1;
+ }
+ assert(mm_vm_frame_free_pages()==free_before-2);
+ for(unsigned i=0;i<33;i++)assert(packed[i]->pages[0].pins==i+1);
+ region_free(packed[3]);
+ pager_region_t *reused=region_allocate(1U);
+ assert(reused==packed[3] && !reused->pages[0].pins);
+ for(unsigned i=33;i--;)region_free(packed[i]);
+ assert(!region_partial[0] && mm_vm_frame_free_pages()==free_before);
+
+ pager_region_t *wide[3];
+ for(unsigned i=0;i<3;i++){wide[i]=region_allocate(100U);assert(wide[i] && !wide[i]->metadata_pages);}
+ assert(mm_vm_frame_free_pages()==free_before-2);
+ for(unsigned i=0;i<3;i++)region_free(wide[i]);
+ pager_region_t *large=region_allocate(400U);
+ assert(large && large->metadata_pages==2 && mm_vm_frame_free_pages()==free_before-2);
+ region_free(large);
+ assert(mm_vm_frame_free_pages()==free_before);
+#endif
+ /* Test the actual lookup index against the authoritative global list.
+    Deliberately collide PIDs 1/65 and include dead-page holes. */
+ assert(!regions);
+ pager_region_t *indexed[128];
+ for(unsigned i=0;i<128;i++) {
+   pager_region_t *r=calloc(1,sizeof(*r)+2*sizeof(pager_page_t));
+   assert(r);indexed[i]=r;
+   r->pid=(i%16==0)?65U:1U+(i%16);
+   r->address=0x40000000U+(i/16)*0x20000U;
+   r->count=2;r->pages[0].alive=true;r->pages[1].alive=(i%3)!=0;
+   region_publish(r);
+ }
+ for(unsigned pass=0;pass<3;pass++) {
+   for(unsigned i=0;i<128;i++)for(unsigned page=0;page<3;page++){
+     pager_region_t *r=indexed[i],*expected=NULL;
+     uint32_t addr=r->address+page*4096U;
+     for(pager_region_t *x=regions;x;x=x->next)
+       if(region_contains(x,r->pid,addr)){expected=x;break;}
+     assert(find_region(r->pid,addr)==expected);
+   }
+   if(pass==0)pager_swap_ids(65U,2U);
+   if(pass==1)pager_swap_ids(2U,1U);
+ }
+ /* A new region in a previously cached negative gap must be visible. */
+ uint32_t gap=0x70000000U;
+ assert(!find_region(65U,gap));
+ pager_region_t *extra=calloc(1,sizeof(*extra)+sizeof(pager_page_t));assert(extra);
+ extra->pid=65U;extra->address=gap;extra->count=1;extra->pages[0].alive=true;
+ region_publish(extra);assert(find_region(65U,gap)==extra);
+ regions=extra->next;region_forget(extra);free(extra);assert(!find_region(65U,gap));
+ while(regions) {
+   pager_region_t *r=regions;regions=r->next;region_forget(r);free(r);
+ }
+ for(unsigned i=0;i<REGION_LOOKUP_BUCKETS;i++)assert(!region_lookup[i]);
+ for(unsigned i=0;i<64;i++)assert(!region_cache[i]);
+ puts("PASS indexed region lookup, colliding PIDs, ID exchange, dead pages, negative cache and removal");
  puts("PASS supervisor metadata/table reserve, validated disk, slot exhaustion/reuse, actual pressure/integrity, failed swapoff, I/O rollback, TLB refusal, permissions, pin rollback, fork isolation, split unmap and process cleanup");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='bk-swap-pager-') as folder:
  d=Path(folder);(d/'test.c').write_text(code)
- subprocess.run(['gcc','-m32','-O2','-Wall','-Wno-misleading-indentation',str(d/'test.c'),'-o',str(d/'test')],check=True)
- subprocess.run([str(d/'test')],check=True)
+ for compact in (0,1):
+  subprocess.run(['gcc','-m32','-O2','-Wall','-Wno-misleading-indentation',
+                  f'-DBLESK_WINE_PAGER_COMPACT={compact}',str(d/'test.c'),'-o',str(d/'test')],check=True)
+  subprocess.run([str(d/'test')],check=True)

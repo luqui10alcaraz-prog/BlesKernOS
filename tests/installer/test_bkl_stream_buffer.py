@@ -24,25 +24,18 @@ code = r'''
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h>
-#define BKL_READ_BUFFER (32U * 1024U)
 #define VFS_O_RDONLY 1
 #define kmemcpy memcpy
 #define kprintf(...) ((void)0)
-typedef struct {
-    uint32_t part_count;
-    uint32_t part_index;
-    int fd;
-    uint32_t part_offset;
-    const char *single_path;
-    uint32_t total_read;
-    uint32_t read_position;
-    uint32_t read_available;
-    uint32_t physical_reads;
-} bkl_stream_t;
-static uint8_t g_bkl_read_ahead[BKL_READ_BUFFER];
+'''
+code += section('#define BKL_READ_BUFFER ', '#define BKL_STORE_BUFFER ')
+code += section('typedef struct {', 'static uint16_t bkl_cell(')
+code += r'''
 static uint8_t part0[200000], part1[200000];
+static uint8_t read_buffer[BKL_READ_BUFFER];
 static uint32_t sizes[2], positions[2];
 static uint32_t open_count, close_count, read_count;
+static uint32_t pit_get_ticks(void) { return read_count; }
 static int vfs_open(const char *path, uint32_t flags) {
     (void)flags;
     open_count++;
@@ -72,6 +65,7 @@ code += section('static bool stream_open_part(', 'static bool stream_u8(')
 code += r'''
 int main(void) {
     bkl_stream_t s = {0};
+    s.read_buffer = read_buffer; s.read_capacity = sizeof(read_buffer);
     reset(200000, 0);
     s.fd = -1; s.part_count = 1; s.single_path = "/SETUP/CORE.BKL";
     assert(stream_open_part(&s, 0));
@@ -82,6 +76,7 @@ int main(void) {
     }
     assert(s.total_read == 200000);
     assert(s.part_offset == 200000);
+    assert(s.read_ticks == s.physical_reads);
     assert(s.physical_reads < 40); /* old implementation needed 200,000 reads */
     assert(!stream_read(&s, part0, 1));
     assert(vfs_close(s.fd));
@@ -89,6 +84,7 @@ int main(void) {
 
     reset(10333, 20555);
     memset(&s, 0, sizeof(s));
+    s.read_buffer = read_buffer; s.read_capacity = sizeof(read_buffer);
     s.fd = -1; s.part_count = 2; s.single_path = NULL;
     assert(stream_open_part(&s, 0));
     uint8_t data[30888];
@@ -104,6 +100,7 @@ int main(void) {
 
     reset(16, 0);
     memset(&s, 0, sizeof(s)); s.fd = -1; s.part_count = 1;
+    s.read_buffer = read_buffer; s.read_capacity = sizeof(read_buffer);
     s.single_path = "/SETUP/CORE.BKL";
     assert(stream_open_part(&s, 0));
     assert(!stream_read(&s, data, 17));

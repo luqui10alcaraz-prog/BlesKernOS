@@ -1,3 +1,4 @@
+#include "../../sdk/include/bleskernos_version.h"
 #include "platform.h"
 #include "css_engine.h"
 
@@ -666,7 +667,7 @@ static bool nsbk_build_request(nsbk_document_t *document, const char *url,
             " HTTP/1.1\r\nHost: ") ||
         !nsbk_request_append(request, capacity, &used, authority) ||
         !nsbk_request_append(request, capacity, &used,
-            "\r\nUser-Agent: NetSurf/3.11 (BlesKernOS 0.9)\r\n"
+            "\r\nUser-Agent: NetSurf/3.11 (BlesKernOS " BLESKERNOS_VERSION ")\r\n"
             "Accept: text/html,application/xhtml+xml,text/css,image/png,image/jpeg,image/gif,image/bmp,*/*;q=0.2\r\n"
             "Accept-Encoding: ")) return false;
     if(!nsbk_request_append(request,capacity,&used,allow_gzip?"gzip\r\n":"identity\r\n"))return false;

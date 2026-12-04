@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "status": "runtime packaging candidates; profile compatibility validation ongoing",
+  "components": {
+    "runtime": {"requires": []},
+    "sdk": {"requires": ["runtime"]},
+    "manuals": {"requires": []},
+    "d3dx9": {"requires": ["runtime"]},
+    "modern-d3dx": {"requires": ["runtime"]}
+  },
+  "profiles": {
+    "full": ["runtime", "sdk", "manuals", "d3dx9", "modern-d3dx"],
+    "classic": ["runtime", "d3dx9"],
+    "core": ["runtime"]
+  },
+  "note": "Classic makes D3DX10/11 and D3D12 optional. Core also makes the versioned D3DX9 utility libraries optional. Shared DirectDraw, WineD3D, D3D9, DXGI, D3D compiler and NT modules remain. Full includes all components."
+}

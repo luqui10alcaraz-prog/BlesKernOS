@@ -7,6 +7,7 @@
 #include "../include/klock.h"
 #include "../include/kernel_domains.h"
 #include "../include/pit.h"
+#include "../include/perfmon.h"
 #include "../include/rtc.h"
 #include "../include/vga.h"
 #include "../include/vfs.h"
@@ -18,6 +19,7 @@
 #include "../include/w3_profile.h"
 #include "../include/gfx3d.h"
 #include "../include/sound.h"
+#include "../include/mouse.h"
 #include "../../gui/gui.h"
 #include "../../ports/tinyx/upstream/tinycorelinux-tinyx/kdrive/fbdev/blesgfx.h"
 
@@ -443,18 +445,30 @@ bool syscall_linux_clone_resources(uint32_t parent_id,uint32_t child_id) {
 #ifndef BLESK_WINE_VERBOSE_TRACE
     (void)vm_before;
 #endif
-    if (!parent || !child) return false;
+    if (!parent || !child) {
+        kprintf("[LINUX:FORKVM] parent=%u child=%u fail=resources free=%u\n",
+                parent_id,child_id,mm_vm_frame_free_pages());
+        return false;
+    }
     syscall_inherit_files(parent_id,child_id);
     if (parent->linux_ldt) {
         child->linux_ldt = (uint8_t *)kmalloc(LINUX_LDT_BYTES);
-        if (!child->linux_ldt) return false;
+        if (!child->linux_ldt) {
+            kprintf("[LINUX:FORKVM] parent=%u child=%u fail=ldt free=%u\n",
+                    parent_id,child_id,mm_vm_frame_free_pages());
+            return false;
+        }
         (void)mm_set_allocation_owner(child->linux_ldt, 0U);
         kmemcpy(child->linux_ldt, parent->linux_ldt, LINUX_LDT_BYTES);
         child->linux_ldt_highwater = parent->linux_ldt_highwater;
     }
     if (!parent->vm_initialized) return true;
     kmemset(&child->vm, 0, sizeof(child->vm));
-    if (!sys_vm_maps_reserve(&child->vm, parent->vm.map_capacity)) return false;
+    if (!sys_vm_maps_reserve(&child->vm, parent->vm.map_capacity)) {
+        kprintf("[LINUX:FORKVM] parent=%u child=%u fail=map-table entries=%u free=%u\n",
+                parent_id,child_id,parent->vm.map_capacity,mm_vm_frame_free_pages());
+        return false;
+    }
     child->vm_initialized=true;
 #ifdef BLESK_WINE_VERBOSE_TRACE
     kprintf("[LINUX:FORKVM] parent=%u child=%u begin free=%u\n",
@@ -479,7 +493,11 @@ bool syscall_linux_clone_resources(uint32_t parent_id,uint32_t child_id) {
         if (!src->address || src->backing || src->shared) continue;
         *dst=*src;
         if((src->flags&VM_MAP_PAGED) &&
-           !pager_clone(parent_id,child_id,src->address,src->length))return false;
+           !pager_clone(parent_id,child_id,src->address,src->length)) {
+            kprintf("[LINUX:FORKVM] parent=%u child=%u fail=pager slot=%u addr=%x len=%u free=%u\n",
+                    parent_id,child_id,i,src->address,src->length,mm_vm_frame_free_pages());
+            return false;
+        }
 #ifdef BLESK_WINE_VERBOSE_TRACE
         kprintf("[LINUX:FORKVM] parent=%u child=%u reserve-meta slot=%u addr=%x len=%u\n",
                 parent_id,child_id,i,src->address,src->length);
@@ -520,7 +538,11 @@ bool syscall_linux_clone_resources(uint32_t parent_id,uint32_t child_id) {
     if (parent->vm.brk_capacity) {
         child->vm.brk_base=parent->vm.brk_base;
         child->vm.brk_current=parent->vm.brk_current;child->vm.brk_capacity=parent->vm.brk_capacity;
-        if(!pager_clone(parent_id,child_id,parent->vm.brk_base,parent->vm.brk_capacity))return false;
+        if(!pager_clone(parent_id,child_id,parent->vm.brk_base,parent->vm.brk_capacity)) {
+            kprintf("[LINUX:FORKVM] parent=%u child=%u fail=brk addr=%x len=%u free=%u\n",
+                    parent_id,child_id,parent->vm.brk_base,parent->vm.brk_capacity,mm_vm_frame_free_pages());
+            return false;
+        }
     }
 #ifdef BLESK_WINE_VERBOSE_TRACE
     kprintf("[LINUX:FORKVM] parent=%u child=%u ok free_before=%u free_after=%u consumed=%u\n",
@@ -3720,7 +3742,7 @@ registers_t *syscall_handler(registers_t *regs) {
     }
     if (input.eax==1U || input.eax==252U) {
         regs->ebx=(input.ebx&255U)<<8;
-        if (input.eax==252U) task_request_exit_process(pid,(int32_t)regs->ebx);
+        if (input.eax==252U) task_linux_exit_group((int32_t)regs->ebx);
     }
 #ifdef BLESK_LINUX_PROFILE
     uint32_t syscall_start = pit_get_ticks();

@@ -56,10 +56,13 @@ $(LBS_DIR)/%.LBS: $(LBS_GEN)/%.o $(LBS_GEN)/%_info.o sdk/lbs/exports.map
 
 $(LBS_DIR)/SYSTEM.LBS: build/sdk/lbs/system.o
 $(filter-out $(LBS_DIR)/SYSTEM.LBS,$(LBS_FILES)): $(LBS_DIR)/SYSTEM.LBS
-$(LBS_DIR)/NGS.LBS: build/sdk/lbs/ngs.o
+$(LBS_DIR)/NGS.LBS: build/sdk/lbs/ngs.o build/sdk/lbs/surface_raster.o
+build/sdk/lbs/surface_raster.o: sdk/lbs/surface_raster.c gui/raster.inc gui/gui.h mk/lbs.mk
+	@mkdir -p $(dir $@)
+	$(CC) $(LBS_FLAGS) -O2 -c $< -o $@
 $(LBS_DIR)/SOUND.LBS: build/sdk/lbs/sound.o
 $(LBS_DIR)/NGS3D.LBS: build/sdk/lbs/ngs3d.o build/sdk/lbs/mesa.o $(LBS_MESA_OBJ) $(LBS_DIR)/NGS.LBS $(LBS_DIR)/VISION.LBS
-$(LBS_DIR)/MEDIA.LBS: build/sdk/lbs/media.o $(LBS_VIDEO_OBJ) $(LBS_DIR)/NGS.LBS $(LBS_DIR)/SOUND.LBS
+$(LBS_DIR)/MEDIA.LBS: build/sdk/lbs/media.o $(LBS_VIDEO_OBJ) $(LBS_DIR)/NGS.LBS $(LBS_DIR)/SOUND.LBS $(LBS_DIR)/VISION.LBS
 $(LBS_DIR)/PRINT.LBS: build/sdk/lbs/print.o build/sdk/lbs/print_facade.o build/sdk/lbs/print_queue.o
 $(LBS_DIR)/CRYPTO.LBS: $(LBS_DIR)/NETWORK.LBS build/sdk/lbs/crypto.o build/sdk/lbs/sha2small.o build/sdk/lbs/dec32be.o build/sdk/lbs/enc32be.o
 $(LBS_DIR)/SECURITY.LBS: build/sdk/lbs/security.o

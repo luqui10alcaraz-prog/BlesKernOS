@@ -52,7 +52,8 @@ static void linux_robust_exit(task_t *t) {
 static void linux_wake_locked(task_t *t,int32_t result) {
     if (!t->linux_signals || !t->linux_signals->futex_key || t->state!=TASK_SLEEPING) return;
     t->linux_signals->futex_key=0;
-    t->context->eax=(uint32_t)result;
+    /* The scheduler's context may be a nested kernel interrupt frame. */
+    t->linux_signals->futex_return_frame->eax=(uint32_t)result;
     t->wake_tick=pit_get_ticks();
     /* El scheduler publica READY cuando el CPU anterior abandono la pila;
      * esto tambien evita encolar el mismo stack en dos CPUs. */
@@ -95,7 +96,11 @@ int32_t task_linux_futex_wait(registers_t *regs,uint32_t address,uint32_t value,
             s->futex_key=0;t->state=TASK_RUNNING;result=-4;break;
         }
     }
-    kspin_unlock_irqrestore(&g_task_table_lock,flags);
+    /* A timer between publishing TASK_SLEEPING and the voluntary switch
+     * could schedule away using a kernel frame. The syscall return path
+     * restores IF from the selected task's frame. */
+    if (!result) task_scheduler_unlock_for_iret(flags);
+    else kspin_unlock_irqrestore(&g_task_table_lock,flags);
     pager_release_word(pin);return result;
 }
 

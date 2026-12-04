@@ -224,8 +224,8 @@ static bool inflate_codes(bit_reader_t *reader, inflate_output_t *output,
     }
 }
 
-int32_t inflate_raw(const void *input, uint32_t input_length,
-                    void *output_data, uint32_t output_capacity) {
+static int32_t inflate_raw_internal(const void *input, uint32_t input_length,
+                    void *output_data, uint32_t output_capacity, bool exact) {
     bit_reader_t reader;
     inflate_output_t output;
     bool final_block = false;
@@ -268,7 +268,18 @@ int32_t inflate_raw(const void *input, uint32_t input_length,
                 return -1;
         } else return -1;
     }
+    if (exact && reader.position != reader.length) return -1;
     return (int32_t)output.length;
+}
+
+int32_t inflate_raw(const void *input, uint32_t input_length,
+                    void *output_data, uint32_t output_capacity) {
+    return inflate_raw_internal(input, input_length, output_data, output_capacity, false);
+}
+
+int32_t inflate_raw_exact(const void *input, uint32_t input_length,
+                          void *output_data, uint32_t output_capacity) {
+    return inflate_raw_internal(input, input_length, output_data, output_capacity, true);
 }
 
 int32_t inflate_zlib(const void *input, uint32_t input_length,

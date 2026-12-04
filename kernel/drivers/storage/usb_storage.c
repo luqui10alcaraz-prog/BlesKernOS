@@ -12,6 +12,10 @@
 #include "../../include/vga.h"
 #include "../../include/task.h"
 
+static void usb_delay_ms(uint32_t ms);
+#include "usb_msc_scsi.h"
+#include "usb_msc_descriptors.h"
+
 #define EHCI_MAX_CONTROLLERS 2
 #define EHCI_MAX_TD 64
 #define EHCI_DIAG_MAX_PORTS 8U
@@ -217,6 +221,8 @@ typedef struct {
     uint8_t bulk_out;
     uint8_t interface_number;
     uint8_t root_port;
+    uint8_t max_lun, last_csw_status;
+    usb_msc_disk_t disk;
     uint16_t bulk_in_packet;
     uint16_t bulk_out_packet;
     uint8_t toggle_in;
@@ -280,17 +286,9 @@ static uint16_t rd16(const void *p) {
     return (uint16_t)b[0] | ((uint16_t)b[1] << 8);
 }
 
-static uint32_t rd32be(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
 
-static void wr32be(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
+
+
 
 static uint32_t mmio_read(ehci_controller_t *hc, uint32_t off) {
     return hc->op[off / 4U];
@@ -545,10 +543,10 @@ static bool ehci_control(ehci_controller_t *hc, uint8_t addr, uint8_t max_packet
 
 static bool ehci_class_lock(ehci_controller_t *hc);
 
-static bool usb_request(ehci_controller_t *hc, uint8_t addr, uint8_t max_packet,
+static bool usb_request_locked(ehci_controller_t *hc, uint8_t addr, uint8_t max_packet,
                         uint8_t type, uint8_t req, uint16_t value,
                         uint16_t index, uint16_t len, void *data) {
-    if (len > 2048U || (len && !data) || !ehci_class_lock(hc)) return false;
+    if (len > 2048U || (len && !data) || !hc || hc->faulted) return false;
     usb_setup_t *setup = hc->setup_dma;
     setup->type = type;
     setup->req = req;
@@ -562,6 +560,14 @@ static bool usb_request(ehci_controller_t *hc, uint8_t addr, uint8_t max_packet,
     bool ok = ehci_control(hc, addr, max_packet, setup, hc->class_dma, len);
     __sync_synchronize();
     if (ok && len && (type & USB_DIR_IN)) kmemcpy(data, hc->class_dma, len);
+    return ok;
+}
+
+static bool usb_request(ehci_controller_t *hc,uint8_t addr,uint8_t max_packet,
+                        uint8_t type,uint8_t req,uint16_t value,
+                        uint16_t index,uint16_t len,void *data) {
+    if (!ehci_class_lock(hc)) return false;
+    bool ok=usb_request_locked(hc,addr,max_packet,type,req,value,index,len,data);
     __sync_lock_release(&hc->transfer_lock);
     return ok;
 }
@@ -569,10 +575,12 @@ static bool usb_request(ehci_controller_t *hc, uint8_t addr, uint8_t max_packet,
 #include "../usb/ehci_class.inc"
 
 static bool usb_clear_halt(usb_mass_device_t *dev, uint8_t endpoint) {
-    return usb_request(dev->hc, dev->addr, dev->max_packet0,
+    bool ok=usb_request(dev->hc, dev->addr, dev->max_packet0,
                        RT_HOST_TO_DEV | RT_STANDARD | RT_ENDPOINT,
                        REQ_CLEAR_FEATURE, USB_FEATURE_ENDPOINT_HALT,
                        endpoint, 0, NULL);
+    if (ok) {if (endpoint&USB_DIR_IN) dev->toggle_in=0;else dev->toggle_out=0;}
+    return ok;
 }
 
 static bool usb_msc_reset_recovery(usb_mass_device_t *dev) {
@@ -594,7 +602,8 @@ static bool usb_msc_reset_recovery(usb_mass_device_t *dev) {
 }
 
 static bool ehci_bulk(usb_mass_device_t *dev, bool in, void *data,
-                      uint32_t len) {
+                      uint32_t len,bool allow_short,uint32_t *actual) {
+    if (actual) *actual=0;
     ehci_controller_t *hc = dev->hc;
     uint8_t ep = in ? (dev->bulk_in & 0x0F) : (dev->bulk_out & 0x0F);
     uint16_t max_packet = in ? dev->bulk_in_packet : dev->bulk_out_packet;
@@ -622,60 +631,75 @@ static bool ehci_bulk(usb_mass_device_t *dev, bool in, void *data,
         ehci_td_init(td, NULL, pid, toggle, g_mass_data_dma, chunk);
         qh = ehci_alloc_qh(hc, dev->addr, ep, max_packet);
         if (!qh) { ehci_free_chain(td); return false; }
-        if (!ehci_run_qh(hc, qh, td, false, NULL, 5000U)) return false;
+        uint32_t token=0;
+        if (!ehci_run_qh(hc, qh, td, false, allow_short?&token:NULL, 5000U)) return false;
+        uint32_t remaining=allow_short?((token>>16)&0x7fffU):0U;
+        if (remaining>chunk) return false;
+        uint32_t got=chunk-remaining;
         __sync_synchronize();
-        if (in) kmemcpy(it, g_mass_data_dma, chunk);
+        if (in && got) kmemcpy(it, g_mass_data_dma, got);
+        if (remaining) packets=got/max_packet+1U; /* terminating short/ZLP */
         toggle ^= packets & 1U;
-        it += chunk;
-        left -= chunk;
+        if (in) dev->toggle_in=(uint8_t)toggle;else dev->toggle_out=(uint8_t)toggle;
+        it += got;
+        left -= got;
+        if (actual) *actual+=got;
+        if (remaining) break;
     }
     if (in) dev->toggle_in = (uint8_t)toggle;
     else dev->toggle_out = (uint8_t)toggle;
     return true;
 }
 
-static bool usb_msc_command_inner(usb_mass_device_t *dev, const uint8_t *cmd,
-                            uint8_t cmd_len, bool in, void *data,
-                            uint32_t data_len) {
-    usb_msc_cbw_t *cbw = dev->cbw_dma;
-    usb_msc_csw_t *csw = dev->csw_dma;
-    uint32_t tag;
-
-    if (!cbw || !csw || cmd_len == 0 || cmd_len > sizeof(cbw->cb))
-        return false;
-    kmemset(cbw, 0, sizeof(*cbw));
-    cbw->signature = CBW_SIGNATURE;
-    tag = ++dev->tag;
-    cbw->tag = tag;
-    cbw->data_len = data_len;
-    cbw->flags = in ? USB_DIR_IN : 0;
-    cbw->cb_len = cmd_len;
-    kmemcpy(cbw->cb, cmd, cmd_len);
-    g_bot_last_opcode = cmd[0];
-
-    g_bot_phase = 1; /* CBW: always 31 bytes OUT */
-    if (!ehci_bulk(dev, false, cbw, sizeof(*cbw))) goto failed;
-    g_bot_phase = 2; /* optional data stage */
-    if (data_len && !ehci_bulk(dev, in, data, data_len)) goto failed;
-    kmemset(csw, 0, sizeof(*csw));
-    g_bot_phase = 3; /* CSW: 13 bytes IN */
-    if (!ehci_bulk(dev, true, csw, sizeof(*csw))) goto failed;
-    if (csw->signature != CSW_SIGNATURE || csw->tag != tag ||
-        csw->status != 0 || csw->residue != 0) {
-        kprintf("  [USB:BOT] bad CSW signature=%x tag=%x expected=%x status=%u residue=%u\n",
-                csw->signature, csw->tag, tag, csw->status, csw->residue);
-        goto failed;
+/* Both helpers run under the controller's BOT transfer lock. */
+static bool usb_msc_clear_halt_locked(usb_mass_device_t *dev,uint8_t endpoint) {
+    bool ok=usb_request_locked(dev->hc,dev->addr,dev->max_packet0,
+        RT_HOST_TO_DEV|RT_STANDARD|RT_ENDPOINT,REQ_CLEAR_FEATURE,
+        USB_FEATURE_ENDPOINT_HALT,endpoint,0U,NULL);
+    if (ok) {if (endpoint&USB_DIR_IN) dev->toggle_in=0;else dev->toggle_out=0;}
+    return ok;
+}
+static bool usb_msc_command_inner(usb_mass_device_t *dev,const uint8_t *cmd,
+                                  uint8_t cmd_len,bool in,void *data,uint32_t data_len) {
+    usb_msc_cbw_t *cbw=dev->cbw_dma;
+    usb_msc_csw_t *csw=dev->csw_dma;
+    uint32_t actual=0,data_actual=0;
+    bool data_error=false;
+    dev->last_csw_status=0xffU;
+    if (!cbw || !csw || !cmd_len || cmd_len>sizeof(cbw->cb)) return false;
+    kmemset(cbw,0,sizeof(*cbw));
+    cbw->signature=CBW_SIGNATURE;cbw->tag=++dev->tag;cbw->data_len=data_len;
+    cbw->flags=in?USB_DIR_IN:0U;cbw->lun=dev->disk.lun;
+    cbw->cb_len=(dev->disk.subclass==4U || dev->disk.subclass==5U) && cmd_len<12U?12U:cmd_len;
+    kmemcpy(cbw->cb,cmd,cmd_len);g_bot_last_opcode=cmd[0];
+    g_bot_phase=1;
+    if (!ehci_bulk(dev,false,cbw,sizeof(*cbw),false,&actual)) goto failed;
+    g_bot_phase=2;
+    if (data_len && !ehci_bulk(dev,in,data,data_len,
+                               in && usb_msc_scsi_short_reply(cmd[0]),&data_actual)) {
+        data_error=true;
+        if (!usb_msc_clear_halt_locked(dev,in?dev->bulk_in:dev->bulk_out)) goto failed;
     }
-    g_bot_phase = 0;
-    return true;
-
+    kmemset(csw,0,sizeof(*csw));g_bot_phase=3;
+    if (!ehci_bulk(dev,true,csw,sizeof(*csw),false,&actual)) {
+        if (!usb_msc_clear_halt_locked(dev,dev->bulk_in) ||
+            !ehci_bulk(dev,true,csw,sizeof(*csw),false,&actual)) goto failed;
+    }
+    if (csw->signature!=CSW_SIGNATURE || csw->tag!=cbw->tag ||
+        csw->residue>data_len || csw->status>2U) goto failed;
+    dev->last_csw_status=csw->status;
+    if (csw->status) goto failed; /* status 1 retains SCSI sense, no BOT reset */
+    if (data_error || (data_len && (!data_actual ||
+        (in && !usb_msc_scsi_reply_valid(cmd[0],data,data_actual)))) ||
+        (!usb_msc_scsi_short_reply(cmd[0]) &&
+         (csw->residue || data_actual!=data_len))) goto failed;
+    g_bot_phase=0;return true;
 failed:
-    g_bot_last_failed_phase = g_bot_phase;
-    g_bot_failures++;
-    kprintf("  [USB:BOT] op=%x FAIL phase=%u (1=CBW 2=DATA 3=CSW) count=%u\n",
-            cmd[0], g_bot_phase, g_bot_failures);
-    g_bot_phase = 0;
-    return false;
+    g_bot_last_failed_phase=g_bot_phase;g_bot_failures++;
+    if (dev->last_csw_status!=1U && g_usb_msc_fail_log_budget)
+        kprintf("[USB:BOT] op=%x phase=%u status=%u failures=%u\n",
+            cmd[0],g_bot_phase,dev->last_csw_status,g_bot_failures);
+    g_bot_phase=0;return false;
 }
 
 static bool usb_msc_command(usb_mass_device_t *dev, const uint8_t *cmd,
@@ -691,6 +715,7 @@ static bool usb_msc_command_retry(usb_mass_device_t *dev, const uint8_t *cmd,
                                   uint32_t data_len) {
     if (usb_msc_command(dev, cmd, cmd_len, in, data, data_len))
         return true;
+    if (dev->last_csw_status==1U) return false;
     if (!usb_msc_reset_recovery(dev))
         return false;
     if (usb_msc_command(dev, cmd, cmd_len, in, data, data_len))
@@ -703,29 +728,24 @@ static bool usb_msc_command_retry(usb_mass_device_t *dev, const uint8_t *cmd,
     return false;
 }
 
-static bool usb_msc_read_capacity(usb_mass_device_t *dev) {
-    uint8_t cmd[10];
-    uint8_t *data = g_mass_capacity_dma;
-    if (!data) return false;
-    kmemset(cmd, 0, sizeof(cmd));
-    kmemset(data, 0, 8);
-    cmd[0] = 0x25;
-    if (!usb_msc_command_retry(dev, cmd, sizeof(cmd), true, data, 8))
-        return false;
-    dev->sectors = rd32be(data) + 1U;
-    return rd32be(data + 4) == BLOCK_SECTOR_SIZE && dev->sectors != 0;
+static bool usb_msc_scsi_command(void *context,const uint8_t *cmd,uint8_t length,
+                                  bool in,void *data,uint32_t size) {
+    return usb_msc_command_retry((usb_mass_device_t *)context,cmd,length,in,data,size);
 }
-
-static bool usb_msc_rw(usb_mass_device_t *dev, uint32_t lba, uint8_t count,
-                       void *buffer, bool write) {
-    uint8_t cmd[10];
-    kmemset(cmd, 0, sizeof(cmd));
-    cmd[0] = write ? 0x2A : 0x28;
-    wr32be(cmd + 2, lba);
-    cmd[7] = 0;
-    cmd[8] = count;
-    return usb_msc_command_retry(dev, cmd, sizeof(cmd), !write, buffer,
-                                 (uint32_t)count * BLOCK_SECTOR_SIZE);
+static bool usb_msc_read_capacity(usb_mass_device_t *dev) {
+    for (uint32_t lun=0;lun<=dev->max_lun;lun++) {
+        dev->disk.lun=(uint8_t)lun;
+        if (usb_msc_scsi_probe(&dev->disk,dev,usb_msc_scsi_command)) {
+            dev->sectors=dev->disk.sectors;return true;
+        }
+        kprintf("[USB:MEDIA] EHCI lun=%u no disponible sense=%x/%x/%x\n",
+            lun,dev->disk.sense_key,dev->disk.asc,dev->disk.ascq);
+    }
+    return false;
+}
+static bool usb_msc_rw(usb_mass_device_t *dev,uint32_t lba,uint8_t count,
+                       void *buffer,bool write) {
+    return usb_msc_scsi_rw(&dev->disk,dev,usb_msc_scsi_command,lba,count,buffer,write);
 }
 
 static bool usb_block_read(block_device_t *block, uint32_t lba, uint8_t count,
@@ -758,10 +778,12 @@ static bool usb_block_write(block_device_t *block, uint32_t lba, uint8_t count,
         }
         return false;
     }
-    /* SYNCHRONIZE CACHE(10), IMMED=0: match ATA/AHCI durable write
-     * completion. Failed/unsupported flush is an I/O error, never success. */
-    uint8_t flush[10];kmemset(flush,0,sizeof(flush));flush[0]=0x35U;
-    return usb_msc_command_retry(dev,flush,sizeof(flush),false,NULL,0U);
+    if (!usb_msc_scsi_sync(&dev->disk,dev,usb_msc_scsi_command)) {
+        kprintf("[USB:SYNC] fallo dev=%s lun=%u sense=%x/%x/%x\n",
+                dev->name,dev->disk.lun,dev->disk.sense_key,dev->disk.asc,dev->disk.ascq);
+        return false;
+    }
+    return true;
 }
 
 static bool usb_try_mass_storage(ehci_controller_t *hc, uint32_t port) {
@@ -770,12 +792,11 @@ static bool usb_try_mass_storage(ehci_controller_t *hc, uint32_t port) {
     uint8_t cfg[2048];
     usb_config_desc_t *cd = (usb_config_desc_t *)cfg;
     usb_interface_desc_t *picked_intf = NULL;
+    usb_msc_interface_t chosen={0};
     uint8_t addr = (uint8_t)(port + 1U);
     uint8_t config_value;
     uint8_t bulk_in = 0, bulk_out = 0;
     uint16_t bulk_in_packet = 0, bulk_out_packet = 0;
-    uint8_t *p;
-    uint8_t *end;
 
     g_ehci_enum_port = port + 1U;
     g_ehci_enum_attempts++;
@@ -846,43 +867,25 @@ static bool usb_try_mass_storage(ehci_controller_t *hc, uint32_t port) {
             cd->config_value, cd->interfaces, cd->total_len);
     ENUM_STAGE(6);
 
-    config_value = cd->config_value;
-    p = cfg + cd->len;
-    end = cfg + cd->total_len;
-    while (p + 2 <= end && p[0] >= 2U) {
-        if (p + p[0] > end) break;
-        if (p[1] == DESC_INTERFACE && p[0] >= sizeof(usb_interface_desc_t)) {
-            usb_interface_desc_t *id = (usb_interface_desc_t *)p;
-            if (picked_intf) break; /* endpoints belong to one interface */
-            if (id->intf_class == USB_CLASS_MASS_STORAGE &&
-                id->intf_subclass == USB_SUBCLASS_SCSI &&
-                id->intf_protocol == USB_PROTOCOL_BULK_ONLY &&
-                id->alternate == 0) {
-                picked_intf = id;
-                bulk_in = bulk_out = 0;
-                kprintf("  [USB:ENUM] MSC interface=%u subclass=%x protocol=%x\n",
-                        id->number, id->intf_subclass, id->intf_protocol);
-            }
-        } else if (picked_intf && p[1] == DESC_ENDPOINT && p[0] >= sizeof(usb_endpoint_desc_t)) {
-            usb_endpoint_desc_t *ed = (usb_endpoint_desc_t *)p;
-            if ((ed->attributes & 0x03) == USB_EP_ATTR_BULK) {
-                if (ed->addr & USB_DIR_IN) {
-                    bulk_in = ed->addr;
-                    bulk_in_packet = rd16(&ed->max_packet);
-                } else {
-                    bulk_out = ed->addr;
-                    bulk_out_packet = rd16(&ed->max_packet);
-                }
-            }
+    bool have_mass=usb_msc_select_interface(cfg,cd->total_len,512U,&chosen);
+    if (!have_mass && dd.configs>1U) {
+        uint8_t alternate[2048];
+        for (uint8_t n=1U;n<dd.configs && n<8U;n++) {
+            if (!usb_request(hc,addr,dd.max_packet0,0x80U,REQ_GET_DESC,
+                 (DESC_CONFIG<<8)|n,0U,9U,alternate)) continue;
+            uint16_t size=rd16(alternate+2);
+            if (size<9U || size>sizeof(alternate) ||
+                !usb_request(hc,addr,dd.max_packet0,0x80U,REQ_GET_DESC,
+                 (DESC_CONFIG<<8)|n,0U,size,alternate) ||
+                !usb_msc_select_interface(alternate,size,512U,&chosen)) continue;
+            kmemcpy(cfg,alternate,size);have_mass=true;break;
         }
-        p += p[0];
     }
-
-    if (picked_intf && (!bulk_in || !bulk_out)) {
-        kprintf("  [USB:ENUM] no MSC BOT interface/endpoints in=%x out=%x\n",
-                bulk_in, bulk_out);
-        g_ehci_enum_failures++;
-        return false;
+    config_value=cd->config_value;
+    if (have_mass) {
+        picked_intf=(usb_interface_desc_t *)(cfg+chosen.offset);
+        bulk_in=chosen.bulk_in;bulk_out=chosen.bulk_out;
+        bulk_in_packet=chosen.in_packet;bulk_out_packet=chosen.out_packet;
     }
     kprintf("  [USB:ENUM] bulk in=%x mps=%u out=%x mps=%u\n",
             bulk_in, bulk_in_packet, bulk_out, bulk_out_packet);
@@ -894,6 +897,9 @@ static bool usb_try_mass_storage(ehci_controller_t *hc, uint32_t port) {
         g_ehci_enum_failures++;
         return false;
     }
+    if (picked_intf && picked_intf->alternate &&
+        !usb_request(hc,addr,dd.max_packet0,RT_HOST_TO_DEV|RT_STANDARD|RT_INTERFACE,
+            0x0bU,picked_intf->alternate,picked_intf->number,0U,NULL)) return false;
     /* ICH4 / older flash firmware may still be settling endpoints after
      * SET_CONFIGURATION. Never submit a BOT CBW immediately afterward. */
     usb_delay_ms(150);
@@ -912,6 +918,7 @@ static bool usb_try_mass_storage(ehci_controller_t *hc, uint32_t port) {
     g_mass.bulk_in = bulk_in;
     g_mass.bulk_out = bulk_out;
     g_mass.interface_number = picked_intf->number;
+    g_mass.disk.subclass=picked_intf->intf_subclass;
     g_mass.bulk_in_packet = bulk_in_packet;
     g_mass.bulk_out_packet = bulk_out_packet;
     if (!g_mass_cbw_dma)
@@ -942,6 +949,11 @@ static bool usb_try_mass_storage(ehci_controller_t *hc, uint32_t port) {
     if (name_slot == 10U) return false;
     g_mass.name[4] = '\0';
 
+    uint8_t max_lun=0;
+    if (usb_request(hc,addr,dd.max_packet0,RT_DEV_TO_HOST|RT_CLASS|RT_INTERFACE,
+                    0xfeU,0U,g_mass.interface_number,1U,&max_lun) && max_lun<=15U)
+        g_mass.max_lun=max_lun;
+    if (!usb_msc_reset_recovery(&g_mass)) return false;
     if (!usb_msc_read_capacity(&g_mass)) {
         kprintf("  [USB:ENUM] FAIL READ_CAPACITY / MSC BOT\n");
         g_ehci_enum_failures++;
@@ -949,10 +961,10 @@ static bool usb_try_mass_storage(ehci_controller_t *hc, uint32_t port) {
     }
 
     if (!block_register_ex(g_mass.name, BLOCK_DEVICE_USB, g_mass.sectors,
-                           BLOCK_SECTOR_SIZE, false, &g_mass,
+                           BLOCK_SECTOR_SIZE, g_mass.disk.read_only, &g_mass,
                            usb_block_read))
         return false;
-    block_set_writer(g_mass.name, usb_block_write);
+    if (!g_mass.disk.read_only) block_set_writer(g_mass.name, usb_block_write);
     g_usb_disk_count++;
     ENUM_STAGE(9);
     kprintf("  [USB] %s: mass storage %u sectores\n",

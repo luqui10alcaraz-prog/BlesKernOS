@@ -46,6 +46,7 @@ typedef struct {
     bk_media_video_t *video;
     bk_media_video_info_t info;
     bool loaded;
+    bool gpu_candidate,gpu_active,gpu_clear_pending,gpu_restore_stream;
     bool playing;
     bool loop;
     uint32_t frame;
@@ -343,9 +344,21 @@ static void viewer_paint(bk_gui_window_t *window UNUSED,
         video_target = viewer_fit_video(state,
             (bk_gui_rect_t){l.video.x + 4, l.video.y + 4, l.video.w - 8, l.video.h - 8});
         bk_gui_surface_fill_rect(surface, video_target, VIEWER_BLACK);
-        if (!bk_media_video_prepare(state->video, state->frame) ||
+        bool prepared=bk_media_video_prepare(state->video,state->frame);
+        bool accelerated=false;
+        if(prepared && state->gpu_candidate && !state->gpu_clear_pending && state->quality==BK_MEDIA_QUALITY_AUTO) {
+            accelerated=bk_media_video_publish_gpu(state->video,state->window,video_target);
+            if(!accelerated){
+                state->gpu_candidate=false;state->gpu_clear_pending=true;
+                state->gpu_restore_stream=true;
+            }
+        }
+        if(state->gpu_active && !accelerated)state->gpu_clear_pending=true;
+        state->gpu_active=accelerated;
+        if(accelerated)zero_memory(&state->render_stats,sizeof(state->render_stats));
+        if (!prepared || (!accelerated &&
             !bk_media_video_draw(surface, state->video, video_target,
-                           state->quality, &state->render_stats)) {
+                           state->quality, &state->render_stats))) {
             bk_gui_surface_draw_text(surface, l.video.x + 18, l.video.y + 18,
                 "Video decode error", 0x00FF8080U, VIEWER_BLACK, false);
         }
@@ -624,6 +637,9 @@ static bool viewer_event(bk_gui_window_t *window UNUSED,
 static void viewer_unload(viewer_state_t *state) {
     if (!state) return;
     viewer_audio_stop(state);
+    if(state->window && (state->gpu_active || state->gpu_clear_pending))
+        bk_gui_window_clear_gpu_viewport(state->window);
+    state->gpu_candidate=state->gpu_active=state->gpu_clear_pending=state->gpu_restore_stream=false;
     if (state->loaded) bk_media_video_close(state->video);
     if (state->window) bk_gui_window_set_streaming(state->window, false);
     if (state->file_data) bk_sys_free(state->file_data);
@@ -704,8 +720,9 @@ static bool viewer_load(viewer_state_t *state, const char *path) {
     state->total_duration_ms = state->info.duration_ms;
     state->quality = BK_MEDIA_QUALITY_AUTO;
     state->audio_cursor_valid = false;
-    /* Ask the OS compositor for the fast opaque/video presentation path. */
-    bk_gui_window_set_streaming(state->window, true);
+    /* GPU publication needs the layered, asynchronous window path. */
+    state->gpu_candidate=info.format==BK_MEDIA_MPEG1 && bk_media_video_gpu_supported();
+    bk_gui_window_set_streaming(state->window, !state->gpu_candidate);
     viewer_schedule_current(state, bk_sys_uptime_ms());
     text_copy(state->path, sizeof(state->path), path);
     text_copy(state->status, sizeof(state->status),
@@ -913,6 +930,14 @@ void bleskernos_program_main(void *unused) {
     }
     bk_gui_window_invalidate(state->window);
     while (bk_gui_window_is_open(state->window) && !bk_proc_exit_requested()) {
+        /* Detach stale GPU layers outside paint callbacks, then repaint CPU pixels. */
+        if(state->gpu_clear_pending){
+            state->gpu_clear_pending=false;
+            bk_gui_window_clear_gpu_viewport(state->window);
+            bk_media_video_gpu_release(state->video);
+            if(state->gpu_restore_stream){state->gpu_restore_stream=false;bk_gui_window_set_streaming(state->window,true);}
+            bk_gui_window_invalidate(state->window);
+        }
         viewer_tick(state);
         bk_sys_sleep_ms(state->playing ? 2U : 8U);
     }

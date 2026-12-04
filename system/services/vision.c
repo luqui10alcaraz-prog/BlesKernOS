@@ -40,6 +40,13 @@ void bleskernos_program_main(gui_desktop_t *desktop) {
     } else {
         bootsplash_show("VISION: DESKTOP", 78);
         deskmanager_install(real_desktop);
+        void *desktop_profile = NULL;
+        uint32_t profile_size = 0;
+        if (bk_file_read_all(BK_BOOT_DESKTOP_PATH, &desktop_profile, &profile_size) && desktop_profile) {
+            if (profile_size && ((const char *)desktop_profile)[0] == '1')
+                deskmanager_set_background(0x008080U);
+            bk_sys_free(desktop_profile);
+        }
         bootsplash_show("VISION: DESKBAR", 86);
         deskbar_install(real_desktop);
         bootsplash_show("VISION: SCREENSAVER", 89);
@@ -56,6 +63,7 @@ void bleskernos_program_main(gui_desktop_t *desktop) {
 
     bk_vision_publish_desktop_preferences(deskmanager_get_background(),
         deskmanager_get_wallpaper_mode(), deskmanager_get_wallpaper_path());
+    gui_compositor_start_cursor_loader();
     bootsplash_show("VISION: READY", 99);
     bk_vision_publish_ready();
 

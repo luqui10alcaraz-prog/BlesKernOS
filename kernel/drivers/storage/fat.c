@@ -1068,6 +1068,45 @@ static bool list_directory_chain(const fat_fs_t *fs, uint32_t start_cluster, fat
     return true;
 }
 
+/* Bounded directory page, preserving the long-name parser across sectors.
+ * The extra matching entry is inspected only to determine whether more exist. */
+static bool list_directory_page(const fat_fs_t *fs,uint32_t start_cluster,uint32_t skip,
+                                fat_dir_entry_t *entries,uint32_t capacity,uint32_t *count,bool *more) {
+    uint32_t found=0;bool done=false,ok=true;fat_lfn_state_t lfn;
+    uint32_t cluster_size=fs->bytes_per_sector*fs->sectors_per_cluster;
+    fat_lfn_reset(&lfn);*more=false;
+    if((fs->type==FAT_TYPE_FAT12 || fs->type==FAT_TYPE_FAT16) && !start_cluster) {
+        uint32_t sector=fs->first_fat_sector+fs->num_fats*fs->fat_size_sectors;
+        for(uint32_t left=fs->root_dir_sectors;left && !done;left--,sector++) {
+            uint8_t data[512];if(!read_sector(fs,sector,data)){ok=false;break;}
+            for(uint32_t i=0;i<fs->bytes_per_sector/32U;i++) {
+                const uint8_t *raw=data+i*32U;fat_dir_entry_t parsed;
+                if(!parse_dir_entry_lfn(raw,&lfn,&parsed)) {if(!raw[0]){done=true;break;}continue;}
+                if(skip){skip--;continue;}
+                if(found==capacity){*more=true;done=true;break;}
+                entries[found++]=parsed;
+            }
+            bootsplash_pulse();task_yield();
+        }
+    } else {
+        uint8_t *data=kmalloc(cluster_size);if(!data)return false;
+        uint32_t cluster=start_cluster,visited=0;
+        while(cluster>=2U && cluster!=0xffffffffU && !done) {
+            if(++visited>fs->total_clusters || !read_cluster(fs,cluster,data)){ok=false;break;}
+            for(uint32_t i=0;i<cluster_size/32U;i++) {
+                const uint8_t *raw=data+i*32U;fat_dir_entry_t parsed;
+                if(!parse_dir_entry_lfn(raw,&lfn,&parsed)) {if(!raw[0]){done=true;break;}continue;}
+                if(skip){skip--;continue;}
+                if(found==capacity){*more=true;done=true;break;}
+                entries[found++]=parsed;
+            }
+            if(!done)cluster=get_next_cluster(fs,cluster);
+        }
+        kfree(data);
+    }
+    *count=found;return ok;
+}
+
 
 static bool find_directory_chain_entry(const fat_fs_t *fs,
                                        uint32_t start_cluster,
@@ -1340,7 +1379,7 @@ static bool partition_entry_lba(const uint8_t *sector, uint32_t index,
 
     if (type == 0 || lba == 0 || sectors == 0) return false;
     if (bootable != 0x00 && bootable != 0x80) return false;
-    if (!is_supported_partition_type(type)) return false;
+    if (type != 0x83U && !is_supported_partition_type(type)) return false;
 
     if (dev && dev->sector_count) {
         if (lba >= dev->sector_count) return false;
@@ -1377,19 +1416,15 @@ static bool fat_try_mount_device(fat_fs_t *fs, block_device_t *dev,
     if (!block_read(dev, 0, 1, sector)) return false;
     if (sector[510] != 0x55 || sector[511] != 0xAA) return false;
 
+    /* Partition type is a hint, not the filesystem signature. Older USB
+     * images and imaging utilities may label a valid BFS4 volume as FAT.
+     * Keep MBR bounds checks and the complete BFS4 journal/CRC validation. */
     for (uint32_t i = 0; i < 4; i++) {
         uint32_t lba = 0;
         if (!partition_entry_lba(sector, i, dev, &lba)) continue;
-        if (fat_mount(fs, dev, lba)) return true;
-    }
-
-    for (uint32_t i = 0; i < 4; i++) {
-        uint32_t off = 446U + i * 16U;
-        uint32_t lba = read_le32(sector + off + 8U);
-        uint32_t count = read_le32(sector + off + 12U);
-        if (sector[off + 4U] == 0x83U && lba && count &&
-            lba < dev->sector_count && count <= dev->sector_count - lba &&
-            bfs4_mount(fs, dev, lba)) return true;
+        kprintf("[MOUNT] dev=%s partition=%u type=%x lba=%u\n",
+                dev->name,i,sector[446U+i*16U+4U],lba);
+        if (fat_mount(fs, dev, lba) || bfs4_mount(fs, dev, lba)) return true;
     }
 
     for (uint32_t i = 0; i < 4; i++) {
@@ -1623,7 +1658,7 @@ bool fat_mount_default(void) {
     const char *preferred_ata[] = {"ata0", "ata1", "ata2", "ata3"};
     const char *preferred_ahci[] = {"ahci0", "ahci1", "ahci2", "ahci3"};
     const char *preferred_sd[] = {"sd0", "sd1", "sd2", "sd3"};
-    const char *preferred_usb[] = {"usb0", "usb1", "usb2", "usb3"};
+    const char *preferred_usb[] = {"usb0", "usb1", "usb2", "usb3", "usb4", "usb5", "usb6", "usb7", "usb8", "usb9"};
     bool have_ata = false;
     bool have_sd = false;
 
@@ -1679,6 +1714,7 @@ bool fat_mount_default(void) {
     }
 
     for (uint32_t i = 0; i < sizeof(preferred_usb)/sizeof(preferred_usb[0]); i++) {
+        if (!block_get(preferred_usb[i])) continue;
         kprintf("Intentando montar %s...\n", preferred_usb[i]);
 
         if (fat_set_active(preferred_usb[i])) {
@@ -1727,6 +1763,14 @@ bool fat_list_dir(const fat_fs_t *fs, const fat_dir_entry_t *dir, fat_dir_entry_
     if (!dir || dir->first_cluster == 0) return fat_list_root(fs, entries, max_entries, count);
     if (!dir->is_directory) return false;
     return list_directory_chain(fs, dir->first_cluster, entries, max_entries, count, NULL);
+}
+bool fat_list_dir_page(const fat_fs_t *fs,const fat_dir_entry_t *dir,uint32_t start,
+                       fat_dir_entry_t *entries,uint32_t capacity,uint32_t *count,bool *more) {
+    if(!fs || !entries || !capacity || !count || !more || (dir && !dir->is_directory))return false;
+    if(fs->type==FAT_TYPE_BFS4)return bfs4_list_page(fs,dir,start,entries,capacity,count,more);
+    uint32_t cluster=dir ? dir->first_cluster : 0U;
+    if(!cluster && fs->type==FAT_TYPE_FAT32)cluster=fs->root_dir_cluster;
+    return list_directory_page(fs,cluster,start,entries,capacity,count,more);
 }
 
 bool fat_list_dir_metadata(const fat_fs_t *fs, const fat_dir_entry_t *dir,

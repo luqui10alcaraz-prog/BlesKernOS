@@ -1,12 +1,16 @@
 #include "../include/file_dialog.h"
 #include "../include/vision_ipc.h"
+#include "../include/vfs_remote.h"
+#include "../include/vfs_network.h"
 #include "../include/vision_resources.h"
 #include "../include/system_sounds.h"
 #include "../include/perfmon.h"
 #include "../include/elf_loader.h"
 #include "../include/memory.h"
+#include "elf_packed.h"
 #include "../include/wine_policy.h"
 #include "../include/paging.h"
+#include "../include/pager.h"
 #include "../include/vfs.h"
 #include "../include/about_dialog.h"
 #include "../include/startup_sound.h"
@@ -55,6 +59,7 @@
 #include "../include/pic.h"
 #include "../include/mouse.h"
 #include "../include/vesa.h"
+#include "../include/smp.h"
 #include "../include/syscall.h"
 #include "../include/network.h"
 
@@ -381,6 +386,7 @@ static uint32_t elf_vision_private_symbol(const char *name) {
     VISION_PRIVATE_EXPORT(bk_vision_publish_desktop_preferences);
     VISION_PRIVATE_EXPORT(bk_vision_native_pending);
     VISION_PRIVATE_EXPORT(bk_vision_native_frame);
+    VISION_PRIVATE_EXPORT(gfx3d_video_draw_owned);
     VISION_PRIVATE_EXPORT(bootsplash_debug);
     VISION_PRIVATE_EXPORT(bk_graphics_icon_load_size);
     VISION_PRIVATE_EXPORT(bootsplash_pulse);
@@ -392,6 +398,7 @@ static uint32_t elf_vision_private_symbol(const char *name) {
     VISION_PRIVATE_EXPORT(gui_window_begin_content_paint);
     VISION_PRIVATE_EXPORT(gui_window_end_content_paint);
     VISION_PRIVATE_EXPORT(gui_get_desktop);
+    VISION_PRIVATE_EXPORT(gui_vision_owner_pid);
     VISION_PRIVATE_EXPORT(bk_vision_driver_window_event);
     VISION_PRIVATE_EXPORT(task_queue_user_upcall_owned);
     VISION_PRIVATE_EXPORT(task_current_process_id);
@@ -407,6 +414,7 @@ static uint32_t elf_vision_private_symbol(const char *name) {
     VISION_PRIVATE_EXPORT(bk_vision_worker_begin);
     VISION_PRIVATE_EXPORT(bk_vision_worker_end);
     VISION_PRIVATE_EXPORT(bk_vision_frame_begin);
+    VISION_PRIVATE_EXPORT(bk_vision_paint_generation);
     VISION_PRIVATE_EXPORT(bk_vision_frame_end);
     VISION_PRIVATE_EXPORT(bk_vision_note_input);
     VISION_PRIVATE_EXPORT(compat_mode_gui_idle_hz);
@@ -417,9 +425,13 @@ static uint32_t elf_vision_private_symbol(const char *name) {
     VISION_PRIVATE_EXPORT(gfx_cursor_show);
     VISION_PRIVATE_EXPORT(gfx_cursor_supported);
     VISION_PRIVATE_EXPORT(gfx_driver_generation);
+    VISION_PRIVATE_EXPORT(gfx_bitblt);
+    VISION_PRIVATE_EXPORT(gfx_flush);
+    VISION_PRIVATE_EXPORT(gfx_wait_fence);
     VISION_PRIVATE_EXPORT(gui_desktop_paint_lock);
     VISION_PRIVATE_EXPORT(gui_desktop_paint_unlock);
     VISION_PRIVATE_EXPORT(gui_gfx_output_depth);
+    VISION_PRIVATE_EXPORT(gui_gfx_present_rect);
     VISION_PRIVATE_EXPORT(gui_gfx_present_rects);
     VISION_PRIVATE_EXPORT(gui_setup_mode);
     VISION_PRIVATE_EXPORT(kmutex_lock);
@@ -454,6 +466,7 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
         EXPORT(mm_alloc_guarded_stack);
         EXPORT(mm_free_guarded_stack);
         EXPORT(paging_kernel_mmio_uncached);
+        EXPORT(paging_kernel_framebuffer_wc);
         EXPORT(kmutex_lock);
         EXPORT(kmutex_unlock);
     }
@@ -929,6 +942,14 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(bk_startup_get);
     EXPORT(bk_startup_save);
     EXPORT(bk_startup_remove);
+    EXPORT(bk_network_share_probe);
+    EXPORT(bk_network_mount);
+    EXPORT(bk_network_unmount);
+    EXPORT(bk_vfs_provider_register);
+    EXPORT(bk_vfs_provider_unregister);
+    EXPORT(bk_vfs_provider_take);
+    EXPORT(bk_vfs_provider_reply);
+    EXPORT(bk_vfs_provider_wait);
     EXPORT(bk_service_control);
     EXPORT(bk_service_ready);
     EXPORT(bk_memory_detail);
@@ -937,6 +958,9 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(bk_vm_swap_enable);
     EXPORT(bk_network_profile_apply);
     EXPORT(bk_network_profile_get);
+    EXPORT(bk_network_profile_apply_v2);
+    EXPORT(bk_network_profile_get_v2);
+    EXPORT(bk_network_profile_install);
 
     EXPORT(bk_console_printf);
     EXPORT(bk_string_length);
@@ -960,6 +984,7 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(bk_perf_reset);
     EXPORT(bk_perf_snapshot);
     EXPORT(bk_perf_benchmark);
+    EXPORT(bk_perf_benchmark_detailed);
     EXPORT(bk_device_block_count);
     EXPORT(bk_device_block_info);
     EXPORT(bk_device_usb_count);
@@ -980,6 +1005,8 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(bk_device_mount_volume);
 
     EXPORT(bk_net_get_info);
+    EXPORT(bk_net_get_counters);
+    EXPORT(bk_net_get_secondary_dns);
     EXPORT(bk_net_dhcp);
     EXPORT(bk_net_ping);
     EXPORT(bk_net_resolve);
@@ -1008,6 +1035,21 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(bk_data_inflate_gzip);
 
     EXPORT(bk_file_open);
+    EXPORT(bk_file_open_confined);
+    EXPORT(bk_file_list_dir_confined);
+    EXPORT(bk_file_list_dir_page_confined);
+    EXPORT(bk_file_mkdir_confined);
+    EXPORT(bk_file_remove_confined);
+    EXPORT(bk_file_rename_confined);
+    EXPORT(bk_file_finish_confined);
+    EXPORT(bk_file_anchor_open);
+    EXPORT(bk_file_anchor_retain);
+    EXPORT(bk_file_open_anchored);
+    EXPORT(bk_file_list_page_anchored);
+    EXPORT(bk_file_mkdir_anchored);
+    EXPORT(bk_file_remove_anchored);
+    EXPORT(bk_file_rename_anchored);
+    EXPORT(bk_file_finish_anchored);
     EXPORT(bk_file_read);
     EXPORT(bk_file_write);
     EXPORT(bk_file_seek);
@@ -1101,6 +1143,7 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(bk_gui_window_set_owner);
     EXPORT(bk_gui_window_invalidate);
     EXPORT(bk_gui_window_set_gpu_viewport);
+    EXPORT(bk_gui_window_set_video_viewport);
     EXPORT(bk_gui_window_clear_gpu_viewport);
     EXPORT(bk_gui_gpu_viewport_supported);
     EXPORT(bk_gui_window_set_text_context);
@@ -1168,6 +1211,7 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
 
     EXPORT(bk_gfx_info);
     EXPORT(bk_gfx_set_mode);
+    EXPORT(bk_boot_display_modes);
     EXPORT(bk_gfx_clear);
     EXPORT(bk_gfx_putpixel);
     EXPORT(bk_gfx_getpixel);
@@ -1204,6 +1248,8 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(bk_system_sound_resize_begin);
     EXPORT(bk_system_sound_resize_end);
     EXPORT(bk_time_datetime);
+    EXPORT(bk_time_can_set_datetime);
+    EXPORT(bk_time_set_datetime);
     EXPORT(bk_datetime_runtime_preferences_get);
     EXPORT(bk_datetime_runtime_preferences_set);
     EXPORT(bk_proc_count);
@@ -1352,6 +1398,10 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(mm_boot_vesa_read8);
     EXPORT(mm_boot_vesa_read16);
     EXPORT(mm_boot_vesa_read32);
+#ifndef BLES_ARCH_ARM32_RPI3
+    EXPORT(x86_vbe_int10);
+    EXPORT(smp_online_cpu_count);
+#endif
     EXPORT(kprintf);
     EXPORT(kstrcat);
     EXPORT(kstrcpy);
@@ -1446,7 +1496,9 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
 
     /* ABI para controladores residentes .DVR. */
     EXPORT(sound_register_driver);
+    EXPORT(sound_register_stream);
     EXPORT(rtc_register_driver);
+    EXPORT(rtc_register_setter);
     EXPORT(mouse_publish_state);
     EXPORT(mouse_register_driver);
     EXPORT(mouse_inject_relative);
@@ -1478,6 +1530,9 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(gfx3d_driver_name);
     EXPORT(gfx3d_capabilities);
     EXPORT(gfx3d_surface_create);
+    EXPORT(gfx3d_video_upload);
+    EXPORT(gfx3d_video_draw);
+
     EXPORT(gfx3d_surface_destroy);
     EXPORT(gfx3d_surface_upload);
     EXPORT(gfx3d_surface_upload_region);
@@ -1490,6 +1545,7 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(gfx3d_depth_download);
     EXPORT(gfx3d_begin);
     EXPORT(gfx3d_draw_triangles);
+    EXPORT(gfx3d_draw_triangles_dual);
     EXPORT(gfx3d_end);
     EXPORT(gfx3d_wait_fence);
     EXPORT(gfx3d_selftest);
@@ -1513,6 +1569,8 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(driver_at);
     EXPORT(driver_load);
     EXPORT(netdev_register);
+    EXPORT(netdev_register_diagnostic);
+    EXPORT(netdev_diagnostic);
     EXPORT(netdev_unregister);
     EXPORT(netdev_present);
     EXPORT(netdev_send);
@@ -1521,6 +1579,7 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(netdev_set_rx_handler);
     EXPORT(netdev_get_info);
     EXPORT(network_register_stack);
+    EXPORT(network_register_secondary_dns);
     EXPORT(network_unregister_stack);
     EXPORT(network_resolve);
     EXPORT(network_socket_open);
@@ -1556,6 +1615,7 @@ static uint32_t elf_kernel_symbol(const char *name, bool supervisor_image) {
     EXPORT(gfx_list_display_modes);
     EXPORT(gfx_list_all_display_modes);
     EXPORT(gfx_overlay_supported);
+    EXPORT(gfx_driver_capabilities);
     EXPORT(gfx_overlay_put);
     EXPORT(gfx_overlay_stop);
 
@@ -1609,6 +1669,11 @@ static uint32_t elf_user_shared_data(const char *name, uint32_t target) {
     else if (kstrcmp(name, "stderr") == 0) published = &g_user_stderr_slot;
     else return target;
 
+    flags = kspin_lock_irqsave(&g_user_thunk_lock);
+    result = (uint32_t)(uintptr_t)*published;
+    kspin_unlock_irqrestore(&g_user_thunk_lock, flags);
+    if (result) return result;
+
     candidate = (uint32_t *)kmalloc(sizeof(uint32_t));
     if (!candidate) return 0U;
     (void)mm_set_allocation_owner(candidate, 0U);
@@ -1649,6 +1714,19 @@ uint32_t elf_user_api_thunk(const char *name, uint32_t target) {
     domains = kernel_domain_mask_for_api(name);
     if (elf_symbol_is_shared_data(name))
         return elf_user_shared_data(name, target);
+    /* Most imports already have a process-independent thunk. Look it up
+     * before touching the allocator; repeated relocations must not allocate
+     * and free executable candidates, or fail just because the heap is full. */
+    flags = kspin_lock_irqsave(&g_user_thunk_lock);
+    for (token = 0U; token < g_user_thunk_count; token++) {
+        if (g_user_targets[token] == target && g_user_thunks[token]) {
+            uint32_t existing = (uint32_t)(uintptr_t)g_user_thunks[token];
+            elf_user_api_set_metadata(token, name, domains, true);
+            kspin_unlock_irqrestore(&g_user_thunk_lock, flags);
+            return existing;
+        }
+    }
+    kspin_unlock_irqrestore(&g_user_thunk_lock, flags);
     /* Phase 1 made kernel .text/.bss supervisor-only. The old static thunk
      * matrix therefore became non-executable from CPL3. Build a candidate in
      * the user-visible heap first, then publish it under a short lock. */
@@ -1923,6 +2001,7 @@ static bool elf_load(const uint8_t *file, uint32_t file_size,
     const elf32_header_t *header = (const elf32_header_t *)file;
     const elf32_section_t *sections;
     uint32_t *addresses;
+    uint32_t *symbol_values = NULL;
     uint8_t *image;
     uint8_t *raw_image;
     uint32_t image_size = 0;
@@ -1993,13 +2072,29 @@ static bool elf_load(const uint8_t *file, uint32_t file_size,
         goto fail;
     }
 
+    /* Per-load cache includes weak/unresolved zero values. It is optional on
+     * memory-constrained machines and never changes import visibility or the
+     * privilege under which a symbol is resolved. */
+    symbol_values = (uint32_t *)kmalloc(symbol_count * sizeof(*symbol_values));
     for (uint32_t i = 0; i < symbol_count; i++) {
         if (!elf_object_string_ok(strings, string_size, symbols[i].name))
             goto malformed;
+        uint32_t value = 0U;
+        if (symbol_values || (symbols[i].shndx == SHN_UNDEF && symbols[i].name))
+            value = elf_symbol_value(&symbols[i], strings, addresses,
+                                      header->shnum, user_image);
+        if (!value && symbol_values && symbols[i].shndx == SHN_UNDEF &&
+            symbols[i].name && ELF32_ST_BIND(symbols[i].info) != STB_WEAK) {
+            /* A new thunk may need this memory more than the optional cache. */
+            kfree(symbol_values);
+            symbol_values = NULL;
+            value = elf_symbol_value(&symbols[i], strings, addresses,
+                                      header->shnum, user_image);
+        }
+        if (symbol_values) symbol_values[i] = value;
         if (symbols[i].shndx == SHN_UNDEF &&
             symbols[i].name != 0 &&
-            elf_symbol_value(&symbols[i], strings, addresses,
-                             header->shnum, user_image) == 0 &&
+            value == 0 &&
             ELF32_ST_BIND(symbols[i].info) != STB_WEAK) {
             kprintf("[ELF] simbolo no resuelto: %s\n", strings + symbols[i].name);
             g_elf_error = "simbolo externo no resuelto";
@@ -2032,7 +2127,8 @@ static bool elf_load(const uint8_t *file, uint32_t file_size,
                 rels[r].offset > target_size - sizeof(uint32_t)) goto malformed;
             place = (uint32_t *)(uintptr_t)
                 (addresses[relsec->info] + rels[r].offset);
-            symbol_value = elf_symbol_value(&symbols[symbol_index], strings,
+            symbol_value = symbol_values ? symbol_values[symbol_index] :
+                elf_symbol_value(&symbols[symbol_index], strings,
                                             addresses, header->shnum,
                                             user_image);
             if (type == R_386_NONE) {
@@ -2052,7 +2148,8 @@ static bool elf_load(const uint8_t *file, uint32_t file_size,
     for (uint32_t i = 0; i < symbol_count; i++) {
         if (symbols[i].shndx != SHN_UNDEF && symbols[i].name != 0 &&
             kstrcmp(strings + symbols[i].name, entry_name) == 0) {
-            uint32_t value = elf_symbol_value(&symbols[i], strings, addresses,
+            uint32_t value = symbol_values ? symbol_values[i] :
+                elf_symbol_value(&symbols[i], strings, addresses,
                                               header->shnum, user_image);
             if (!value) break;
             *image_out = image;
@@ -2061,6 +2158,7 @@ static bool elf_load(const uint8_t *file, uint32_t file_size,
                 kprintf("[PERF:ELF] entry=%s address=%x image=%x\n",
                     entry_name, value, (uint32_t)(uintptr_t)image);
             kfree(addresses);
+            kfree(symbol_values);
             return true;
         }
     }
@@ -2072,6 +2170,7 @@ malformed:
 fail:
     kfree(raw_image);
     kfree(addresses);
+    kfree(symbol_values);
     return false;
 }
 
@@ -2096,6 +2195,7 @@ static bool elf_load_streamed(const char *path, const char *entry_name,
     elf32_rel_t *relocations = NULL;
     char *strings = NULL;
     uint32_t *addresses = NULL;
+    uint32_t *symbol_values = NULL;
     uint8_t *raw_image = NULL;
     uint8_t *image;
     uint32_t image_size = 0U;
@@ -2203,14 +2303,26 @@ static bool elf_load_streamed(const char *path, const char *entry_name,
         goto done;
     }
 
+    symbol_values = (uint32_t *)kmalloc(symbol_count * sizeof(*symbol_values));
     for (uint32_t i = 0U; i < symbol_count; i++) {
         if (!elf_object_string_ok(strings, string_size, symbols[i].name)) {
             g_elf_error = "nombre de simbolo ELF fuera de rango";
             goto done;
         }
+        uint32_t value = 0U;
+        if (symbol_values || (symbols[i].shndx == SHN_UNDEF && symbols[i].name))
+            value = elf_symbol_value(&symbols[i], strings, addresses,
+                                      header.shnum, user_image);
+        if (!value && symbol_values && symbols[i].shndx == SHN_UNDEF &&
+            symbols[i].name && ELF32_ST_BIND(symbols[i].info) != STB_WEAK) {
+            kfree(symbol_values);
+            symbol_values = NULL;
+            value = elf_symbol_value(&symbols[i], strings, addresses,
+                                      header.shnum, user_image);
+        }
+        if (symbol_values) symbol_values[i] = value;
         if (symbols[i].shndx == SHN_UNDEF && symbols[i].name != 0U &&
-            elf_symbol_value(&symbols[i], strings, addresses,
-                             header.shnum, user_image) == 0U &&
+            value == 0U &&
             ELF32_ST_BIND(symbols[i].info) != STB_WEAK) {
             kprintf("[ELF] simbolo no resuelto: %s\n",
                     strings + symbols[i].name);
@@ -2235,6 +2347,11 @@ static bool elf_load_streamed(const char *path, const char *entry_name,
            el primer cluster por cada bloque de 1 KiB y elimina una carrera
            con otros lectores VFS durante los yields de esa caminata. */
         relocations = (elf32_rel_t *)kmalloc(relsec->size);
+        if (!relocations && symbol_values) {
+            kfree(symbol_values);
+            symbol_values = NULL;
+            relocations = (elf32_rel_t *)kmalloc(relsec->size);
+        }
         if (!relocations || !elf_read_exact(fd, relsec->offset, relocations,
                                             relsec->size)) {
             g_elf_error = "no se pudieron leer relocaciones ELF";
@@ -2258,7 +2375,8 @@ static bool elf_load_streamed(const char *path, const char *entry_name,
                 }
                 place = (uint32_t *)(uintptr_t)
                     (addresses[relsec->info] + relocations[r].offset);
-                symbol_value = elf_symbol_value(&symbols[symbol_index],
+                symbol_value = symbol_values ? symbol_values[symbol_index] :
+                    elf_symbol_value(&symbols[symbol_index],
                     strings, addresses, header.shnum, user_image);
                 if (type == R_386_NONE) { /* no relocation */ }
                 else if (type == R_386_32) *place += symbol_value;
@@ -2277,7 +2395,8 @@ static bool elf_load_streamed(const char *path, const char *entry_name,
         if (symbols[i].shndx != SHN_UNDEF && symbols[i].name != 0U &&
             symbols[i].name < string_size &&
             kstrcmp(strings + symbols[i].name, entry_name) == 0) {
-            uint32_t value = elf_symbol_value(&symbols[i], strings, addresses,
+            uint32_t value = symbol_values ? symbol_values[i] :
+                elf_symbol_value(&symbols[i], strings, addresses,
                                               header.shnum, user_image);
             if (!value) break;
             *image_out = image;
@@ -2301,6 +2420,7 @@ done:
     if (symbols) kfree(symbols);
     if (relocations) kfree(relocations);
     if (addresses) kfree(addresses);
+    if (symbol_values) kfree(symbol_values);
     if (sections) kfree(sections);
     return result;
 }
@@ -3329,6 +3449,10 @@ static int elf_spawn_program_internal(const char *path, gui_desktop_t *desktop,
             g_elf_error = "no se pudo leer el programa";
             return -1;
         }
+        if (!elf_unpack_native_file(&file, &size, &g_elf_error)) {
+            kfree(file);
+            return -1;
+        }
 #if ELF_LOAD_TIMING
         timing_read = pit_get_ticks();
 #endif
@@ -3598,6 +3722,10 @@ bool elf_load_resident(const char *path, const char *entry_symbol,
         g_elf_error = "no se pudo leer el modulo";
         return false;
     }
+    if (!elf_unpack_native_file(&file, &size, &g_elf_error)) {
+        kfree(file);
+        return false;
+    }
     bool loaded = elf_load((const uint8_t *)file, size, entry_symbol,
                            image_out, entry_out, false);
     kfree(file);
@@ -3612,19 +3740,39 @@ bool elf_linux_clone_images(uint32_t parent,uint32_t child) {
     for (uint32_t i=0;i<ELF_PROCESS_IMAGE_MAX;i++) {
         elf_process_image_t *src=&g_process_images[i],*dst=NULL;
         if (src->process_id!=parent) continue;
-        if (!src->linux_length) return false;
+        if (!src->linux_length) {
+            kprintf("[LINUX:FORKELF] parent=%u child=%u fail=empty-image slot=%u\n",parent,child,i);
+            return false;
+        }
         for (uint32_t j=0;j<ELF_PROCESS_IMAGE_MAX;j++)
             if (!g_process_images[j].process_id) {dst=&g_process_images[j];break;}
-        if (!dst) return false;
+        if (!dst) {
+            kprintf("[LINUX:FORKELF] parent=%u child=%u fail=image-table slot=%u\n",parent,child,i);
+            return false;
+        }
         void *raw=kzalloc(src->linux_length+4096+sizeof(void *));
-        if (!raw) return false;
+        if (!raw) {
+            kprintf("[LINUX:FORKELF] parent=%u child=%u fail=heap slot=%u bytes=%u freevm=%u\n",
+                    parent,child,i,src->linux_length,mm_vm_frame_free_pages());
+            return false;
+        }
         void *image=(void *)elf_align((uint32_t)raw+sizeof(void *),4096);
         ((void **)image)[-1]=raw;
+#if BLESK_WINE_LOW_RAM_EXPERIMENT
+        if(mm_physical_top()>=56U*1024U*1024U && mm_physical_top()<72U*1024U*1024U)
+            (void)pager_ensure_free_frames(32U);
+#endif
         if (!paging_process_copy(parent,child,src->linux_address,(uint32_t)image,src->linux_length)) {
+            kprintf("[LINUX:FORKELF] parent=%u child=%u fail=paging-copy slot=%u addr=%x bytes=%u freevm=%u\n",
+                    parent,child,i,src->linux_address,src->linux_length,mm_vm_frame_free_pages());
             kfree(raw);return false;
         }
         void *pin=src->linux_address_pin?src->linux_address_pin:((void **)src->image)[-1];
-        if(!mm_pin_address_allocation(pin)) {kfree(raw);return false;}
+        if(!mm_pin_address_allocation(pin)) {
+            kprintf("[LINUX:FORKELF] parent=%u child=%u fail=pin slot=%u freevm=%u\n",
+                    parent,child,i,mm_vm_frame_free_pages());
+            kfree(raw);return false;
+        }
         *dst=*src;dst->process_id=child;dst->image=image;dst->linux_address_pin=pin;
         mm_set_allocation_owner(raw,child);
     }

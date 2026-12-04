@@ -17,6 +17,8 @@ sys.path.insert(0,str(ROOT/'tools'))
 from bfs4_update import Editor
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--out',type=Path,default=Path('/tmp/blesk-netsurf-smoke'))
+p.add_argument('--base',type=Path,default=ROOT/'build/bleskernos-ata-user.img')
+p.add_argument('--tcg',action='store_true',help='use software emulation instead of KVM')
 p.add_argument('--large',action='store_true',help='Serve a gzip HTML body larger than the former 80 KiB decode limit')
 p.add_argument('--chunked',action='store_true')
 p.add_argument('--bad-gzip',action='store_true',help='Verify a failed gzip GET retries with identity')
@@ -61,9 +63,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args):pass
 server=http.server.ThreadingHTTPServer(('0.0.0.0',0),Handler)
 threading.Thread(target=server.serve_forever,daemon=True).start()
-subprocess.run(['make','netsurf','build/stage2.bin','build/system/services/vision.o','build/system/drivers/NETSTACK.DVR'],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
+subprocess.run(['make']+([] if a.baseline else ['netsurf'])+
+               ['build/stage2.bin','build/system/services/vision.o','build/system/drivers/NETSTACK.DVR'],
+               cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
 image=out/'browser.img';sock=out/'qmp.sock';sock.unlink(missing_ok=True)
-subprocess.run(['cp','--reflink=auto',str(ROOT/'build/bleskernos-ata-user.img'),str(image)],check=True)
+subprocess.run(['cp','--reflink=auto',str(a.base),str(image)],check=True)
 with image.open('r+b') as disk:
     disk.seek(512);disk.write((ROOT/'build/stage2.bin').read_bytes())
     disk.seek(9*512);disk.write((ROOT/'build/kernel.bin').read_bytes().ljust(1280*1024,b'\0'))
@@ -78,9 +82,9 @@ if a.slow:e.update('/SYSTEM/USER/CONFIG/NETSURF.INI',b'resources=2000\n')
 url=a.url or ('file:///SYSTEM/USER/NSLOCAL.HTM' if a.local else f'http://10.0.2.2:{server.server_port}/')
 e.update('/SYSTEM/USER/CONFIG/STARTUP.INI',f'4|1|1|10|0|1|3000|Browser test|/SYSTEM/PROGRAMS/NETSURF.BEX|{url}|Browser test\n'.encode());e.finish()
 log=out/'guest.log';log.unlink(missing_ok=True)
-proc=subprocess.Popen(['qemu-system-i386','-accel','kvm','-cpu','host','-smp','1','-m','128','-drive',f'file={image},format=raw,if=ide','-vga','vmware','-display','none','-serial',f'file:{log}','-netdev','user,id=net0','-device','rtl8139,netdev=net0','-qmp',f'unix:{sock},server=on,wait=off','-no-reboot','-no-shutdown'],stderr=(out/'qemu.log').open('w'))
+proc=subprocess.Popen(['qemu-system-i386','-accel','tcg' if a.tcg else 'kvm','-cpu','qemu32' if a.tcg else 'host','-smp','1','-m','128','-drive',f'file={image},format=raw,if=ide','-vga','vmware','-display','none','-serial',f'file:{log}','-netdev','user,id=net0','-device','rtl8139,netdev=net0','-qmp',f'unix:{sock},server=on,wait=off','-no-reboot','-no-shutdown'],stderr=(out/'qemu.log').open('w'))
 try:
-    deadline=time.monotonic()+80
+    deadline=time.monotonic()+(180 if a.tcg else 80)
     while time.monotonic()<deadline:
         text=log.read_text(errors='replace') if log.exists() else ''
         assert '[TASK] excepcion' not in text and '[PANIC]' not in text,text[-2000:]

@@ -1,0 +1,53 @@
+BlesKernOS - Lector BFS4 para Windows 1.1
+===================================
+
+1. Apagá BlesKernOS normalmente después de guardar ATI_BOOT.TXT.
+2. Conectá su pendrive o disco a Windows.
+3. Clic derecho en BlesKernOS-BFS4-Reader.exe > Ejecutar como administrador.
+4. Discos físicos y USB... > elegí el disco por número, modelo y capacidad.
+   Si lo conectaste después de abrir el selector, pulsá Actualizar lista.
+   Pulsá Abrir en solo lectura.
+5. Pulsá Extraer ATI_BOOT.TXT y guardalo en el Escritorio de Windows.
+
+Si Windows ofrece formatear o inicializar el dispositivo, cancelá ese aviso.
+El lector no necesita letra de unidad ni instalar un controlador.
+El selector incluye discos internos, externos y pendrives, incluso sin letra
+de unidad. Si no abriste el programa como administrador, al abrir un disco
+Windows solicitará el permiso correspondiente para reiniciar el lector.
+Si cancelás ese permiso, el programa permanece abierto sin leer el disco.
+
+También podés usar Abrir imagen... con un archivo .img/.raw/.bin sin ejecutar
+como administrador. Cerrá QEMU antes de abrir su imagen.
+
+Para otros archivos: recorré las carpetas, seleccioná un archivo y pulsá
+Extraer archivo... La vista previa muestra texto UTF-8 (hasta 64 KiB).
+La extracción guarda el archivo completo. No sobrescribe archivos existentes:
+elegí otro nombre si el destino ya existe.
+
+Requiere Windows con .NET Framework 4.x (incluido normalmente en Windows 10/11).
+No requiere Python, WSL, QEMU, conexión a Internet ni instalar un driver.
+
+ALCANCE
+- Solo lectura del origen. No formatea, repara ni escribe el dispositivo.
+- BFS4 versión 0x00020000 de BlesKernOS 0.10; imágenes ATA, imágenes USB MBR,
+  particiones MBR primarias y volúmenes BFS4 sin área de arranque.
+- Extents directos e indirectos, archivos vacíos y nombres UTF-8.
+- Enlaces: muestra/extrae sus datos; nunca sigue el enlace en Windows.
+- No monta una letra de unidad. No incluye FAT, BFS32, GPT, particiones
+  extendidas, imágenes comprimidas, VDI, VHD ni QCOW2.
+- Rechaza CRC de metadatos incorrectos, geometría/extents inválidos,
+  directorios cíclicos y transacciones pendientes. No hace recuperación.
+- DIRTY con metadatos coherentes se puede leer y se indica en el estado.
+  BFS4 no guarda checksum del contenido de los archivos.
+- Límites: 262144 inodos, 64 MiB por tabla, un millón de extents.
+
+AUTOMATIZACIÓN (PowerShell, esperar al proceso)
+$p = Start-Process .\BlesKernOS-BFS4-Reader.exe -Wait -PassThru -ArgumentList `
+  '/extract "C:\disco.img" /ATI_BOOT.TXT "C:\salida\ATI_BOOT.TXT"'
+$p.ExitCode
+
+/list ORIGEN INFORME: escribe la lista de archivos en un TXT nuevo.
+/extract ORIGEN /RUTA/ARCHIVO DESTINO: extrae desde un único volumen BFS4.
+/devices INFORME: lista dispositivos físicos (no abre ni lee sus sectores).
+Código 0: correcto; 1: error; 2: argumentos incorrectos.
+En errores de CLI intenta guardar DESTINO.error.txt; nunca sobrescribe.

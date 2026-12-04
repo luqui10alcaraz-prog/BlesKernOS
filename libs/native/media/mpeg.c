@@ -333,10 +333,70 @@ bool vv_mpeg_prepare(vv_video_t *video, uint32_t frame_index) {
                   (double)video->fps_num;
         frame = plm_seek_frame(decoder, seconds, 1);
     }
-    if (!frame) return false;
+    if (!frame) {
+        /* A failed decode/seek may have reused decoder-owned plane buffers. */
+        video->mpeg.decoded_frame = NULL;
+        video->mpeg.decoded_valid = false;
+        video->frame_prepared = false;
+        video->frame_image_valid = false;
+        return false;
+    }
     video->mpeg.decoded_frame = frame;
     video->mpeg.decoded_index = frame_index;
     video->mpeg.decoded_valid = true;
+    return true;
+}
+
+bool vv_mpeg_yuy2_layout(const vv_video_t *video,bool pot,vv_yuy2_layout_t *out) {
+    if(!out)return false;
+    *out=(vv_yuy2_layout_t){0};
+    if(!video || video->format!=VV_FORMAT_MPEG1 || !video->width || !video->height ||
+       video->width>VV_MAX_WIDTH || video->height>VV_MAX_HEIGHT)return false;
+    uint32_t w=video->width,h=video->height,sw=(w+1U)&~1U,sh=h;
+    if(pot) {
+        sw=2U;sh=1U;
+        while(sw<w)sw*=2U;
+        while(sh<h)sh*=2U;
+    }
+    *out=(vv_yuy2_layout_t){w,h,sw,sh,sw*2U,sw*sh*2U};
+    return true;
+}
+
+/* Nearest vertical chroma reconstruction (4:2:0 -> 4:2:2).
+ * Pack Y0 Cb Y1 Cr; preserve limited-range samples unchanged for GPU CSC. */
+bool vv_mpeg_pack_yuy2(const vv_video_t *video,bool pot,uint8_t *out,uint32_t capacity) {
+    vv_yuy2_layout_t l;
+    if(!out || !vv_mpeg_yuy2_layout(video,pot,&l) || capacity<l.bytes ||
+       !video->frame_prepared || !video->mpeg.decoded_valid ||
+       video->mpeg.decoded_index!=video->prepared_frame)return false;
+    const plm_frame_t *f=mpeg_frame(video);
+    uint32_t cw=(l.width+1U)/2U,ch=(l.height+1U)/2U;
+    if(!f || f->width!=l.width || f->height!=l.height ||
+       !f->y.data || !f->cb.data || !f->cr.data ||
+       f->y.width<l.width || f->y.height<l.height ||
+       f->cb.width<cw || f->cb.height<ch || f->cr.width<cw || f->cr.height<ch ||
+       (uint64_t)(l.height-1U)*f->y.width+l.width>0x7fffffffU ||
+       (uint64_t)(ch-1U)*f->cb.width+cw>0x7fffffffU ||
+       (uint64_t)(ch-1U)*f->cr.width+cw>0x7fffffffU)return false;
+    for(uint32_t y=0;y<l.height;y++) {
+        const uint8_t *yp=f->y.data+y*f->y.width;
+        const uint8_t *cb=f->cb.data+(y/2U)*f->cb.width;
+        const uint8_t *cr=f->cr.data+(y/2U)*f->cr.width;
+        uint8_t *dst=out+y*l.pitch;
+        uint32_t x=0;
+        for(;x+1U<l.width;x+=2U) {
+            dst[0]=yp[x];dst[1]=cb[x/2U];dst[2]=yp[x+1U];dst[3]=cr[x/2U];
+            dst+=4;
+        }
+        /* Replicate the final visible luma and chroma, including odd width. */
+        uint8_t last=yp[l.width-1U],u=cb[cw-1U],v=cr[cw-1U];
+        for(;x<l.storage_width;x+=2U) {
+            dst[0]=last;dst[1]=u;dst[2]=last;dst[3]=v;dst+=4;
+        }
+    }
+    const uint8_t *lastrow=out+(l.height-1U)*l.pitch;
+    for(uint32_t y=l.height;y<l.storage_height;y++)
+        vv_memcpy(out+y*l.pitch,lastrow,l.pitch);
     return true;
 }
 

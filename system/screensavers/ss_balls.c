@@ -16,6 +16,7 @@
 #include "ss_mesa.h"
 #include "ss_scale.h"
 #include "ss_timing.h"
+#include "ss_present.h"
 
 #define SS_INPUT_GRACE_MS 500U
 
@@ -74,6 +75,7 @@ typedef struct {
     gui_desktop_t *desktop;
     gui_program_t *program;
     ss_mesa_surface_t mesa;
+    ss_presenter_t presenter;
     uint32_t *pixels;
     uint16_t render_w;
     uint16_t render_h;
@@ -145,8 +147,10 @@ static void ss_balls_configure_resolution(ss_balls_state_t *st,
                                            const gui_desktop_t *desktop) {
     uint32_t w = SS_BALLS_W;
     uint32_t h = SS_BALLS_H;
+    uint32_t max_w=SS_BALLS_RENDER_MAX_W,max_h=SS_BALLS_RENDER_MAX_H;
 
     if (!st) return;
+    if (ss_presenter_available(&st->presenter)) {max_w=320U;max_h=240U;}
 
     if (desktop && desktop->surface.width && desktop->surface.height) {
         w = desktop->surface.width;
@@ -164,13 +168,13 @@ static void ss_balls_configure_resolution(ss_balls_state_t *st,
     /* TinyGL es enteramente software. Renderizar a 800x600/1024x768 para
        luego presentar cada píxel consume mucho más que la propia animación.
        Conservamos la relación de aspecto y escalamos al componer. */
-    if (w > SS_BALLS_RENDER_MAX_W) {
-        h = h * SS_BALLS_RENDER_MAX_W / w;
-        w = SS_BALLS_RENDER_MAX_W;
+    if (w > max_w) {
+        h = h * max_w / w;
+        w = max_w;
     }
-    if (h > SS_BALLS_RENDER_MAX_H) {
-        w = w * SS_BALLS_RENDER_MAX_H / h;
-        h = SS_BALLS_RENDER_MAX_H;
+    if (h > max_h) {
+        w = w * max_h / h;
+        h = max_h;
     }
 
     st->render_w = (uint16_t)w;
@@ -592,23 +596,29 @@ static void ss_balls_render_frame(ss_balls_state_t *st) {
 
     ss_balls_update(st, now);
 
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (unsigned attempt = 0U; attempt < 2U; attempt++) {
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-    glTranslatef(0.0f, 0.0f,
-                 -(SS_BALLS_VIEW_HALF_HEIGHT * SS_BALLS_VIEW_NEAR));
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        glTranslatef(0.0f, 0.0f,
+                     -(SS_BALLS_VIEW_HALF_HEIGHT * SS_BALLS_VIEW_NEAR));
 
-    ss_balls_draw_box(st);
-    glMaterialfv(GL_FRONT, GL_SPECULAR, specular);
-    glMaterialfv(GL_FRONT, GL_SHININESS, &shininess);
+        ss_balls_draw_box(st);
+        glMaterialfv(GL_FRONT, GL_SPECULAR, specular);
+        glMaterialfv(GL_FRONT, GL_SHININESS, &shininess);
 
-    for (uint32_t i = 0; i < st->ball_count; i++)
-        ss_balls_draw_sphere(&st->balls[i]);
+        for (uint32_t i = 0; i < st->ball_count; i++)
+            ss_balls_draw_sphere(&st->balls[i]);
 
-    if (!ss_mesa_surface_present(&st->mesa)) return;
-    st->pixels = st->mesa.pixels;
-    st->frames++;
+        if (!ss_mesa_surface_present(&st->mesa)) {
+            if (st->mesa.retry_frame) continue;
+            return;
+        }
+        st->pixels = st->mesa.pixels;
+        st->frames++;
+        return;
+    }
 }
 
 #ifdef SS_BALLS_EMBEDDED_PREVIEW
@@ -679,6 +689,11 @@ static void ss_balls_paint(gui_program_t *program, gui_desktop_t *desktop,
 
     if (!st || !desktop || !surface || !st->active) return;
 
+    if (st->presenter.active) {
+        bk_gui_gfx_clear(surface,0);
+        return;
+    }
+
     now = bk_sys_uptime_ms();
     if (ss_frame_due(now, &st->last_frame_ms)) {
         ss_balls_render_frame(st);
@@ -702,6 +717,7 @@ static void ss_balls_cleanup(gui_desktop_t *desktop, ss_balls_state_t *st) {
         bk_gui_desktop_unregister_program(desktop, program);
     }
 
+    ss_presenter_stop(&st->presenter);
     if (st->gl_ready) ss_mesa_surface_destroy(&st->mesa);
     st->pixels = NULL;
 
@@ -713,13 +729,15 @@ static void ss_balls_cleanup(gui_desktop_t *desktop, ss_balls_state_t *st) {
 static bool ss_balls_event(gui_program_t *program, gui_desktop_t *desktop,
                            const gui_event_t *event) {
     ss_balls_state_t *st = program ? (ss_balls_state_t *)program->state : NULL;
+    (void)desktop;
 
     if (!st || !event) return false;
     if (ss_balls_input_event(event) &&
         (int32_t)(bk_sys_uptime_ms() - st->input_armed_ms) < 0)
         return true;
     if (ss_balls_input_event(event)) {
-        ss_balls_cleanup(desktop, st);
+        /* Defer teardown until the main loop returns from this upcall. */
+        st->active=false;
         return true;
     }
     return false;
@@ -729,10 +747,11 @@ bool ss_balls_is_active(void);
 
 bool ss_balls_handle_global_event(gui_desktop_t *desktop,
                                   const gui_event_t *event) {
+    (void)desktop;
     if (!ss_balls_is_active() || !ss_balls_input_event(event)) return false;
     if ((int32_t)(bk_sys_uptime_ms() - g_ss_balls->input_armed_ms) < 0)
         return true;
-    ss_balls_cleanup(desktop, g_ss_balls);
+    g_ss_balls->active=false;
     return true;
 }
 
@@ -757,23 +776,24 @@ void ss_balls_open_from_desktop(gui_desktop_t *desktop) {
     ss_balls_configure_resolution(st, desktop);
     ss_balls_configure_world(st);
 
+    if (!ss_balls_init_gl(st)) {
+        ss_balls_cleanup(desktop,st);
+        return;
+    }
+    ss_balls_render_frame(st);
+    (void)ss_presenter_put(&st->presenter,desktop,st->pixels,st->render_w,st->render_h);
+    st->input_armed_ms=bk_sys_uptime_ms()+SS_INPUT_GRACE_MS;
     st->program = bk_gui_desktop_register_program(desktop, "ss_balls", st,
                                                ss_balls_paint,
                                                ss_balls_event,
                                                NULL);
     if (!st->program) {
-        bk_sys_free(st);
+        ss_balls_cleanup(desktop,st);
         return;
     }
 
     g_ss_balls = st;
 
-    if (!ss_balls_init_gl(st)) {
-        ss_balls_cleanup(desktop, st);
-        return;
-    }
-
-    ss_balls_render_frame(st);
     bk_gui_desktop_invalidate_all(desktop);
     bk_gui_request_paint();
 }
@@ -784,7 +804,7 @@ void ss_balls_main(gui_desktop_t *desktop) {
 
     if (!target || ss_balls_is_active()) return;
     ss_balls_open_from_desktop(target);
-    if (!ss_balls_is_active()) return;
+    if (!g_ss_balls) return;
 
     /* El proceso marca un cuadro a ~30 FPS. Antes el callback se despertaba a
        sí mismo sin límite y hacía trabajar al compositor aun entre cuadros. */
@@ -792,13 +812,23 @@ void ss_balls_main(gui_desktop_t *desktop) {
     while (ss_balls_is_active() && !bk_proc_exit_requested()) {
         uint32_t now = bk_sys_uptime_ms();
         if (ss_frame_due(now, &last_request)) {
+            ss_balls_state_t *st=g_ss_balls;
+            if (!st || !st->active) break;
+            if (st->presenter.active) {
+                ss_balls_render_frame(st);
+                if (st->active && ss_presenter_put(&st->presenter,target,st->pixels,
+                                                   st->render_w,st->render_h)) {
+                    bk_sys_sleep_ms(1U);
+                    continue;
+                }
+            }
             bk_gui_desktop_invalidate_all(target);
             bk_gui_request_paint();
         }
         bk_sys_sleep_ms(5U);
     }
 
-    if (bk_proc_exit_requested() && ss_balls_is_active())
+    if (g_ss_balls)
         ss_balls_cleanup(target, g_ss_balls);
 }
 

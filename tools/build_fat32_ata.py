@@ -346,7 +346,7 @@ def main():
 
         edition_title = "Developer" if developer else "User"
         root_readme = (
-            f"BlesKernOS 0.9 - {edition_title} Edition\r\n"
+            f"BlesKernOS 0.10 - {edition_title} Edition\r\n"
             "Apps: /SYSTEM/PROGRAMS\r\n"
             "Commands: /SYSTEM/COMMANDS\r\n"
             "Core: /SYSTEM/CORE\r\n"
@@ -363,7 +363,7 @@ def main():
             "::/README.TXT": root_readme.encode("ascii"),
             "::/SYSTEM/EDITION.TXT": (edition + "\r\n").encode("ascii"),
             "::/DOCS/README.TXT": (
-                f"BlesKernOS 0.9 {edition_title} Edition.\r\n"
+                f"BlesKernOS 0.10 {edition_title} Edition.\r\n"
                 "Este disco ATA usa FAT32.\r\n"
                 "Abra Help Center para tareas comunes y diagnostico.\r\n"
             ).encode("ascii"),
@@ -462,6 +462,7 @@ def main():
             ("archive_manager.o", ROOT_DIR / "build" / "programs" / "archive_manager.o", "Archive Manager"),
             ("disk_tools.o", ROOT_DIR / "build" / "programs" / "disk_tools.o", "Disk Tools"),
             ("network_status.o", ROOT_DIR / "build" / "programs" / "network_status.o", "Network Status"),
+            ("network_neighborhood.o", ROOT_DIR / "build" / "programs" / "network_neighborhood.o", "Entorno de red"),
             ("clipboard_viewer.o", ROOT_DIR / "build" / "programs" / "clipboard_viewer.o", "Clipboard Viewer"),
             ("defrag.o", ROOT_DIR / "build" / "programs" / "defrag.o", "Desfragmentador de disco"),
             ("event_viewer.o", ROOT_DIR / "build" / "programs" / "event_viewer.o", "Event Viewer"),
@@ -668,6 +669,11 @@ def main():
             ("::/SYSTEM/SERVICES/SCREENSV.BEX", screensaverd_path, "ScreenSaver daemon"),
             ("::/SYSTEM/SERVICES/VISION.BEX", ROOT_DIR / "build" / "system" / "services" / "vision.o", "Vision GUI service"),
             ("::/SYSTEM/SERVICES/PRINTSPL.BEX", ROOT_DIR / "build" / "system" / "services" / "printspool.o", "PrintSpool daemon"),
+            ("::/SYSTEM/SERVICES/LAND.BEX", ROOT_DIR / "build" / "system" / "services" / "land.o", "LAN discovery daemon"),
+            ("::/SYSTEM/SERVICES/LANFILES.BEX", ROOT_DIR / "build" / "system" / "services" / "lanfiles.o", "LAN files daemon"),
+            ("::/SYSTEM/SERVICES/LANMOUNT.BEX", ROOT_DIR / "build" / "system" / "services" / "lanmount.o", "LAN mount provider"),
+            ("::/SYSTEM/CONTROL/NETWORK.CPL", ROOT_DIR / "build" / "system" / "control" / "network.o", "Network CPL"),
+            ("::/SYSTEM/DOCS/LAN.TXT", ROOT_DIR / "docs" / "LAN.md", "LAN services guide"),
             ("::/SYSTEM/SCREENS/SSLOGO.SCV", ss_logo_path, "ScreenSaver logo"),
             ("::/SYSTEM/SCREENS/SSPIPES.SCV", ss_pipes_path, "ScreenSaver pipes"),
             ("::/SYSTEM/SCREENS/SSBALLS.SCV", ss_balls_path, "ScreenSaver balls"),
@@ -832,7 +838,8 @@ def main():
             print("Warning: BLESKERNOS.BMP not found; Deskbar will use its "
                   "fallback mark", file=sys.stderr)
 
-        wine_root = ROOT_DIR / "ports/wine/package/wine-11.0-i386/rootfs"
+        wine_package = ROOT_DIR / os.environ.get("BLES_WINE_PACKAGE", "ports/wine/package/wine-11.0-i386")
+        wine_root = wine_package / "rootfs"
         wine_program = wine_root / "opt/wine/bin/wine"
         tinyx_program = wine_root / "WINEGATE/bin/XFBDEV"
         launcher = ROOT_DIR / "build/wine/wine-launch"
@@ -867,7 +874,7 @@ def main():
               "::/SYSTEM/WINE/WINDOWS/SYSTEM32/BLESICONS.DLL")
         # The installed prefix disables automatic wineboot updates. New builtin
         # drivers still need their PE stub in the Windows DLL search directory.
-        mcopy(image, ROOT_DIR / "ports/wine/package/wine-11.0-i386/rootfs/opt/wine/lib/wine/i386-windows/wineoss.drv",
+        mcopy(image, wine_root / "opt/wine/lib/wine/i386-windows/wineoss.drv",
               "::/SYSTEM/WINE/WINDOWS/SYSTEM32/WINEOSS.DRV")
         # Keep the historical extensionless path for shell/tests, and install
         # an .ELF alias for WINE.BEX.  The public bk_app_launch() API routes
@@ -876,11 +883,12 @@ def main():
         mcopy(image, launcher, "::/WINEGATE/BIN/wine-launch")
         mcopy(image, launcher, "::/WINEGATE/BIN/wine-launch.ELF")
         mcopy(image, ROOT_DIR / "build/wine/wine-ready.exe", "::/WINEGATE/BIN/wine-ready.exe")
+        mcopy(image, ROOT_DIR / "build/wine/wine-link.exe", "::/WINEGATE/BIN/wine-link.exe")
         mcopy(image, tool_launcher, "::/WINEGATE/BIN/wine-tool.ELF")
         mmd(image, "::/WINEGATE/CACHE")
         mmd(image, "::/WINEGATE/CACHE/FONTCONFIG")
         mcopy_tree(image,
-                   ROOT_DIR / "ports/wine/package/wine-11.0-i386/licenses",
+                   wine_package / "licenses",
                    "::/DOCS/WINE")
         mcopy(image,
               ROOT_DIR / "ports/tinyx/upstream/tinycorelinux-tinyx/COPYING",

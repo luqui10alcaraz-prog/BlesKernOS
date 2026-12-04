@@ -1,0 +1,47 @@
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -135,7 +135,7 @@
+ 
+ [DefaultInstall.Services]
+ AddService=BITS,0,BITSService
+-AddService=EventLog,0x800,EventLogService
++AddService=EventLog,0x10,EventLogService
+ AddService=HTTP,0,HTTPService
+ AddService=MSIServer,0,MSIService
+ AddService=RpcSs,0,RpcSsService
+@@ -155,7 +155,7 @@
+ 
+ [DefaultInstall.ntx86.Services]
+ AddService=BITS,0,BITSService
+-AddService=EventLog,0x800,EventLogService
++AddService=EventLog,0x10,EventLogService
+ AddService=HTTP,0,HTTPService
+ AddService=MSIServer,0,MSIService
+ AddService=RpcSs,0,RpcSsService
+@@ -175,7 +175,7 @@
+ 
+ [DefaultInstall.ntamd64.Services]
+ AddService=BITS,0,BITSService
+-AddService=EventLog,0x800,EventLogService
++AddService=EventLog,0x10,EventLogService
+ AddService=HTTP,0,HTTPService
+ AddService=MSIServer,0,MSIService
+ AddService=RpcSs,0,RpcSsService
+@@ -195,7 +195,7 @@
+ 
+ [DefaultInstall.ntarm64.Services]
+ AddService=BITS,0,BITSService
+-AddService=EventLog,0x800,EventLogService
++AddService=EventLog,0x10,EventLogService
+ AddService=HTTP,0,HTTPService
+ AddService=MSIServer,0,MSIService
+ AddService=RpcSs,0,RpcSsService
+@@ -901,7 +901,7 @@
+ DisplayName="Event Log"
+ ServiceBinary="%11%\svchost.exe -k LocalServiceNetworkRestricted"
+ ServiceType=32
+-StartType=2
++StartType=3
+ ErrorControl=1
+ 
+ [HTTPService]

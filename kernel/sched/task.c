@@ -1,6 +1,7 @@
 #include "../include/file_dialog.h"
 #include "../include/vision_resources.h"
 #include "../include/vision_ipc.h"
+#include "../include/vfs_remote.h"
 #include "../include/gfx3d.h"
 #include "../include/pager.h"
 #include "../include/task.h"
@@ -273,8 +274,10 @@ static void task_fpu_build_initial_state(void) {
     kmemset(g_initial_fpu_state, 0, sizeof(g_initial_fpu_state));
     __asm__ volatile ("fninit" : : : "memory");
     if (g_fpu_fxsr) {
-        uint32_t mxcsr = 0x1F80U;
-        __asm__ volatile ("ldmxcsr %0" : : "m"(mxcsr) : "memory");
+        if (g_fpu_sse) {
+            uint32_t mxcsr = 0x1F80U;
+            __asm__ volatile ("ldmxcsr %0" : : "m"(mxcsr) : "memory");
+        }
         __asm__ volatile ("fxsave (%0)" : : "r"(g_initial_fpu_state) : "memory");
     } else {
         __asm__ volatile ("fnsave (%0); fwait; frstor (%0)"
@@ -774,8 +777,13 @@ static void task_release_resources(task_t *task) {
      * las allocations restantes del proceso. */
     vision_file_dialog_process_cleanup(process_id);
     vision_ipc_process_cleanup(process_id);
+    vfs_remote_process_cleanup(process_id);
     gfx3d_process_cleanup(process_id);
+    gfx_overlay_process_cleanup(process_id);
     syscall_process_cleanup(process_id);
+    kernel_domains_enter(KDOMAIN_VFS);
+    vfs_remote_native_process_cleanup(process_id);
+    kernel_domains_exit(KDOMAIN_VFS);
     elf_process_cleanup(process_id);
     paging_process_destroy(process_id);
 #ifdef BLESK_WINE_VERBOSE_TRACE
@@ -1306,6 +1314,7 @@ static int task_create_internal(const char *name, task_entry_t entry,
         if(creator && creator->process_id==process_id) {
             task->priority=creator->priority;
             task->exit_requested=creator->exit_requested;
+            task->linux_exit_group_pending=creator->linux_exit_group_pending;
             if(creator->exit_requested)task->exit_code=creator->exit_code;
         }
     }
@@ -2511,7 +2520,8 @@ bool task_request_exit(uint32_t pid) {
     return result;
 }
 
-bool task_request_exit_process(uint32_t process_id, int32_t exit_code) {
+static bool task_request_process_exit(uint32_t process_id, int32_t exit_code,
+                                      bool linux_exit_group) {
     int wake_slots[TASK_MAX];
     uint32_t wake_count = 0U;
     uint32_t running_mask = 0U;
@@ -2521,10 +2531,15 @@ bool task_request_exit_process(uint32_t process_id, int32_t exit_code) {
     flags = kspin_lock_irqsave(&g_task_table_lock);
     for (int i = 0; i < TASK_MAX; i++) {
         if (tasks[i].process_id != process_id ||
-            tasks[i].state == TASK_UNUSED || tasks[i].system)
+            tasks[i].state == TASK_UNUSED || tasks[i].system ||
+            (linux_exit_group && !tasks[i].linux_abi))
             continue;
+        result = true;
+        if (tasks[i].linux_exit_group_pending) continue;
         tasks[i].exit_code = exit_code;
         tasks[i].exit_requested = true;
+        if (linux_exit_group)
+            __atomic_store_n(&tasks[i].linux_exit_group_pending, true, __ATOMIC_RELEASE);
         if (tasks[i].running_cpu >= 0 && tasks[i].running_cpu < 32)
             running_mask |= 1U << (uint32_t)tasks[i].running_cpu;
         if (tasks[i].state == TASK_SLEEPING) {
@@ -2535,7 +2550,6 @@ bool task_request_exit_process(uint32_t process_id, int32_t exit_code) {
                 tasks[i].wake_tick = pit_get_ticks();
             }
         }
-        result = true;
     }
     kspin_unlock_irqrestore(&g_task_table_lock, flags);
     if (smp_scheduler_started()) {
@@ -2544,6 +2558,14 @@ bool task_request_exit_process(uint32_t process_id, int32_t exit_code) {
         smp_reschedule_mask(running_mask);
     }
     return result;
+}
+
+bool task_request_exit_process(uint32_t process_id, int32_t exit_code) {
+    return task_request_process_exit(process_id, exit_code, false);
+}
+
+void task_linux_exit_group(int32_t status) {
+    (void)task_request_process_exit(task_current_process_id(), status, true);
 }
 
 bool task_query_pid(uint32_t pid, bool *active, int32_t *exit_code,
@@ -3415,7 +3437,7 @@ bool task_finish_user_upcall(registers_t *regs) {
                 gui_gfx_present_rect(&gui_get_desktop()->surface,
                                      gui_window_content_rect(window));
                 window->dirty = false;
-            } else if (!captured || window->content_repaint) {
+            } else if (!captured) {
                 window->dirty = true;
             } else if (first_content_frame) {
                 /* Vision v3.6 keeps a persistent shell layer underneath the
@@ -3426,14 +3448,20 @@ bool task_finish_user_upcall(registers_t *regs) {
                 gui_desktop_invalidate_rect(gui_get_desktop(),
                                             window->bounds);
             } else {
+                /* Only client pixels were published. Chrome/menu/widget
+                 * setters record their own damage; redrawing the full frame
+                 * here repeats title stipple/text work on every animation. */
                 gui_desktop_invalidate_rect(gui_get_desktop(),
-                                            window->bounds);
+                                            gui_window_content_rect(window));
             }
             /* A mode change can invalidate a direct surface while its old
                callback is still returning. Ask for the replacement frame
                even on the no-cache path; otherwise the cleared background
                could remain visible until unrelated input arrives. */
-            if (!direct_low_memory || !captured) gui_request_paint();
+            if (!direct_low_memory || !captured) {
+                gui_request_paint();
+                vision_ipc_notify_work();
+            }
         }
     } else if (task->active_upcall.payload_argument == -3 &&
                task->active_upcall.argument_count > 1) {

@@ -1,4 +1,4 @@
-# Kernel de BlesKernOS 0.9
+# Kernel de BlesKernOS 0.10
 
 | Directorio | Responsabilidad |
 | --- | --- |

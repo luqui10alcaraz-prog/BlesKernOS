@@ -21,9 +21,13 @@ def migrated_source(source):
 
 
 def application_payloads(include_developer=False):
-    return {config['destination']: migrated_source(ROOT/key)
-            for key, config in APPLICATIONS.items()
-            if include_developer or config.get('kind') != 'developer'}
+    payloads = {config['destination']: migrated_source(ROOT/key)
+                for key, config in APPLICATIONS.items()
+                if include_developer or config.get('kind') != 'developer'}
+    if '/SYSTEM/PROGRAMS/GFXBENCH.BEX' in payloads:
+        payloads['/SYSTEM/PROGRAMS/GLXS.PAK'] = ROOT/'programs/glexcess/GLXS.PAK'
+        payloads['/SYSTEM/PROGRAMS/GLXS.TXT'] = ROOT/'programs/glexcess/LICENSE'
+    return payloads
 
 
 def remove_old_libraries(editor):

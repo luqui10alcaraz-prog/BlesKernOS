@@ -5,6 +5,7 @@
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <X11/extensions/Xfixes.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1097,7 +1098,20 @@ int main(int argc, char **argv)
     /* CD autorun installers and batch files use paths relative to their own
      * directory. Resolve the argument before changing the child's cwd; keep
      * Wine services and the launcher in their original working directory. */
-    if (!warmup && strchr(argv[1], '/') && !strchr(argv[1], ':')) {
+    if (!warmup && isalpha((unsigned char)argv[1][0]) && argv[1][1] == ':'
+            && (argv[1][2] == '\\' || argv[1][2] == '/')) {
+        int copied = snprintf(application_directory, sizeof(application_directory),
+                "/WINEGATE/prefix/dosdevices/%c:%s",
+                tolower((unsigned char)argv[1][0]), argv[1] + 2);
+        if (copied < 0 || (size_t)copied >= sizeof(application_directory)) return 2;
+        for (char *p = application_directory; *p; ++p)
+            if (*p == '\\') *p = '/';
+        char *slash = strrchr(application_directory, '/');
+        slash[1] = 0;
+        struct stat directory;
+        if (!stat(application_directory, &directory) && S_ISDIR(directory.st_mode))
+            application_cwd = application_directory;
+    } else if (!warmup && strchr(argv[1], '/') && !strchr(argv[1], ':')) {
         if (argv[1][0] == '/') {
             if (snprintf(application_path, sizeof(application_path), "%s", argv[1]) >=
                 (int)sizeof(application_path)) return 2;
@@ -1362,11 +1376,16 @@ int main(int argc, char **argv)
         /* A shell link is not a PE image. Let ShellExecute resolve its target,
          * arguments and working directory, and keep TinyX alive for the game. */
         char *const linkargs[] = {"/OPT/WINE/bin/wine", "start", "/wait", "/unix", argv[1], NULL};
+        char *const winlinkargs[] = {"/OPT/WINE/bin/wine", "start", "/wait", argv[1], NULL};
+        char *const link_client[] = {"/OPT/WINE/bin/wine", "/WINEGATE/bin/wine-link.exe", argv[1], NULL};
+        int have_link_client = shortcut && !access(link_client[1], R_OK);
         char *const desktopargs[] = {"/OPT/WINE/bin/wine", "explorer", virtual_desktop, argv[1], NULL};
         char *const first_video_args[] = {"/OPT/WINE/bin/wine", argv[1],
             "+set", "vid_fullscreen", "0", "+set", "vid_ref", "soft", NULL};
         app = start_at(virtual_desktop[0] ? desktopargs : (ends_with(argv[1], ".bat") || ends_with(argv[1], ".cmd"))
-                       ? batargs : shortcut ? linkargs : quake2_first_video_setup(argv[1], application_cwd)
+                       ? batargs : shortcut ? (have_link_client ? link_client
+                               : argv[1][0] == '/' ? linkargs : winlinkargs)
+                       : quake2_first_video_setup(argv[1], application_cwd)
                        ? first_video_args : exeargs, application_cwd);
     }
     if (app < 0) {

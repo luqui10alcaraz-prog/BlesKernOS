@@ -59,7 +59,7 @@ class UI:
     def calibrate(self):
         for _ in range(35):
             self.hmp('mouse_move -40 -40')
-            time.sleep(.08)
+            time.sleep(.025)
         self.position = [0, 0]
 
     def move(self, x, y):
@@ -69,8 +69,8 @@ class UI:
             self.hmp(f'mouse_move {dx} {dy}')
             self.position[0] += dx
             self.position[1] += dy
-            time.sleep(.10)
-        time.sleep(.25)
+            time.sleep(.03)
+        time.sleep(.1)
 
     def click(self, x, y):
         self.move(x, y)
@@ -81,7 +81,7 @@ class UI:
 
     def key(self, key):
         self.hmp('sendkey ' + key)
-        time.sleep(.45 if key.startswith(('ctrl-', 'alt-')) else .25)
+        time.sleep(.45 if key.startswith(('ctrl-', 'alt-')) else .13)
 
     def text(self, text):
         keys = {'.': 'dot', '/': 'slash', ' ': 'spc', '-': 'minus'}
@@ -160,7 +160,6 @@ def main():
     sock = ROOT / 'build/ui-medium-qmp.sock'
     sock.unlink(missing_ok=True)
     serial = out / 'boot.log'
-    serial.unlink(missing_ok=True)
     with (out / 'qemu.log').open('w') as log:
         process = subprocess.Popen([
             'qemu-system-i386', '-accel', args.accel, '-cpu', 'host' if args.accel=='kvm' else 'qemu32', '-m', '256', '-smp', '2',
@@ -169,7 +168,7 @@ def main():
             '-qmp', f'unix:{sock},server=on,wait=off', '-no-reboot',
         ], stderr=log)
         try:
-            for _ in range(600):
+            for _ in range(180):
                 if process.poll() is not None:
                     raise RuntimeError('QEMU exited before the desktop')
                 if sock.exists() and serial.exists() and 'DESKTOP RELEASED' in serial.read_text(errors='replace'):
@@ -184,7 +183,7 @@ def main():
                           'files': '/SYSTEM/PROGRAMS/FILE.BEX'}.get(name.lower(),
                           '/SYSTEM/CONTROL/' + name.upper())
                 process_name = 'texteditor' if name.lower() == '/uitest.txt' else Path(target).name
-                deadline = time.monotonic() + 90
+                deadline = time.monotonic() + 45
                 while time.monotonic() < deadline:
                     boot = serial.read_text(errors='replace')
                     if '[LBS:APP] FAIL' in boot or 'excepcion Ring 3' in boot:

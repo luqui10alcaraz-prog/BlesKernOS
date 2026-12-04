@@ -89,6 +89,24 @@ static uint64_t invoke(void *fn,void *dst,const void *src,uint32_t len){
  assert(valid && !cleanup && !raw_calls && !spaces && !pins && !heap_pins);return r;
 }
 int main(void){
+ /* Read-span lifetime used by packed GPU uploads: cross-page identity heap
+  * memory, read-only mappings, denied payload, overflow and retirement. */
+ void *token=NULL;
+ assert(native_read_span_pin(7,user+4090,40,&token));
+ assert(spaces==1&&pins==1&&heap_pins==1&&token==user);
+ native_read_span_unpin(7,user+4090,40,token);
+ assert(!spaces&&!pins&&!heap_pins);
+ readonly=true;
+ assert(native_read_span_pin(7,source+4090,40,&token)&&!token);
+ native_read_span_unpin(7,source+4090,40,token);readonly=false;
+ deny_payload=true;assert(!native_read_span_pin(7,user,32,&token)&&!token);deny_payload=false;
+ assert(!native_read_span_pin(7,user+8190,8,&token));
+ assert(!native_read_span_pin(7,(const void*)(uintptr_t)0xfffffff0U,32,&token));
+ retiring=true;assert(!native_read_span_pin(7,user,32,&token));retiring=false;
+ assert(!native_read_span_pin(7,&kernel_owned,4,&token));
+ assert(!native_read_span_pin(7,user,0,&token));
+ assert(!spaces&&!pins&&!heap_pins);
+ puts("PASS pinned video read span lifetime, cross-page range, readonly data, overflow, denied/retiring memory");
  uint32_t value=0x10203040;memcpy(source,&value,4);
  assert(!invoke(kmemcpy,&kernel_owned,source,4));assert(kernel_owned==0xb1e50000);
  assert(!invoke(memcpy,&kernel_owned,source,4));assert(kernel_owned==0xb1e50000);

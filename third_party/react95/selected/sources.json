@@ -1,0 +1,12 @@
+{
+  "package": "@react95/icons",
+  "version": "2.5.3",
+  "url": "https://registry.npmjs.org/@react95/icons/-/icons-2.5.3.tgz",
+  "icons": {
+    "ExecutableWindow": "Progman8_32x32_4.png",
+    "ModemFax": "Fax_32x32_4.png"
+  },
+  "mini_icons": {
+    "ModemFax": "Fax_16x16_4.png"
+  }
+}

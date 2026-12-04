@@ -7,6 +7,8 @@
 #include "../libc/include/stdio.h"
 
 #define SETUP_START_INI "/SYSTEM/USER/START.INI"
+#define SETUP_START_PENDING "/SYSTEM/USER/START.NEW"
+#define SETUP_PACKAGES_INI "/SYSTEM/SETUP/PACKAGES.INI"
 #define SETUP_DEFAULT_PROGRAM "/SYSTEM/PROGRAMS/SETUP.BEX"
 
 static bool setup_value(const char *text, const char *key,
@@ -37,7 +39,13 @@ bool setup_boot_requested(void) {
     uint32_t size = 0U;
     char mode[32];
     bool requested = false;
-    if (!vfs_read_all(SETUP_START_INI, &raw, &size) || !raw) return false;
+    if (!vfs_read_all(SETUP_START_INI, &raw, &size) || !raw) {
+        /* BFS4 can be interrupted between removing the old destination and
+         * publishing a replacement. The pending packages allow a safe retry. */
+        vfs_dir_entry_t pending, packages;
+        return vfs_stat(SETUP_START_PENDING, &pending) && pending.type == VFS_NODE_FILE &&
+               vfs_stat(SETUP_PACKAGES_INI, &packages) && packages.type == VFS_NODE_FILE;
+    }
     requested = setup_value((const char *)raw, "Boot", mode, sizeof(mode)) &&
                 (kstrcmp(mode, "Setup") == 0 || kstrcmp(mode, "SETUP") == 0);
     kfree(raw);

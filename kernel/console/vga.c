@@ -27,6 +27,49 @@ static vga_output_clear_t clear_sink = NULL;
 static void *output_context = NULL;
 static uint32_t output_route = 0;
 
+/* A sink can call process-private LBS code. Never invoke it with a child's
+ * CR3: the same virtual address can name another library (or its data).
+ * The waiting Terminal task drains this bounded mailbox in its own context. */
+#define VGA_CONSOLE_OUTPUT_CAPACITY (64U * 1024U)
+static char console_output[VGA_CONSOLE_OUTPUT_CAPACITY];
+static uint32_t console_output_head, console_output_tail, console_output_dropped;
+static bool console_output_clear_pending;
+static kspinlock_t console_output_lock = KSPINLOCK_INITIALIZER;
+
+static void vga_console_output_defer(char c) {
+    uint32_t flags=kspin_lock_irqsave(&console_output_lock);
+    uint32_t next=(console_output_head+1U)%VGA_CONSOLE_OUTPUT_CAPACITY;
+    if(next!=console_output_tail) {
+        console_output[console_output_head]=c;
+        console_output_head=next;
+    } else console_output_dropped++;
+    kspin_unlock_irqrestore(&console_output_lock,flags);
+}
+
+void vga_console_output_drain(void) {
+    if(!output_sink || !output_route || task_current_process_id()!=output_route)return;
+    /* Do not hold a spinlock while entering the frontend or its GUI APIs. */
+    for(;;) {
+        char batch[256];uint32_t count=0,dropped;
+        uint32_t flags=kspin_lock_irqsave(&console_output_lock);
+        bool clear=console_output_clear_pending;
+        console_output_clear_pending=false;
+        while(count<sizeof(batch) && console_output_tail!=console_output_head) {
+            batch[count++]=console_output[console_output_tail];
+            console_output_tail=(console_output_tail+1U)%VGA_CONSOLE_OUTPUT_CAPACITY;
+        }
+        dropped=console_output_dropped;console_output_dropped=0;
+        kspin_unlock_irqrestore(&console_output_lock,flags);
+        if(clear && clear_sink)clear_sink(output_context);
+        for(uint32_t i=0;i<count;i++)output_sink(batch[i],output_context);
+        if(dropped) {
+            const char *warning="\n[Terminal: salida visual desbordada; salida completa en COM1]\n";
+            while(*warning)output_sink(*warning++,output_context);
+        }
+        if(count<sizeof(batch))break;
+    }
+}
+
 /* stdin de la terminal grafica. Es deliberadamente global porque actualmente
  * el escritorio admite una sola Terminal y el output sink tambien es unico.
  * El route evita que otro proceso pueda consumir las teclas de esa Terminal. */
@@ -51,6 +94,82 @@ static volatile uint32_t com1_log_length;
 static volatile uint32_t com1_log_dropped;
 static volatile uint32_t com1_timeout_count;
 static volatile uint32_t com1_tx_bytes;
+
+/* Separate from the boot log: retain the most recent diagnostic output in
+ * RAM, and touch the disk only when the operator explicitly exports it. */
+#define VGA_TRACE_CAPACITY (64U * 1024U)
+static char trace_log[VGA_TRACE_CAPACITY];
+static uint32_t trace_head, trace_size, trace_overwritten;
+static volatile bool trace_active;
+static bool trace_exporting, trace_quiet_serial;
+static kspinlock_t trace_lock = KSPINLOCK_INITIALIZER;
+
+static bool trace_capture(char c) {
+    bool quiet = false;
+    if (!trace_active) return false;
+    uint32_t flags = kspin_lock_irqsave(&trace_lock);
+    if (trace_active) {
+        trace_log[trace_head] = c;
+        trace_head = (trace_head + 1U) % VGA_TRACE_CAPACITY;
+        if (trace_size < VGA_TRACE_CAPACITY) ++trace_size;
+        else if (trace_overwritten != 0xFFFFFFFFU) ++trace_overwritten;
+        quiet = trace_quiet_serial;
+    }
+    kspin_unlock_irqrestore(&trace_lock, flags);
+    return quiet;
+}
+
+bool vga_trace_start(bool quiet_serial) {
+    uint32_t flags = kspin_lock_irqsave(&trace_lock);
+    bool ok = !trace_exporting;
+    if (ok) {
+        trace_head = trace_size = trace_overwritten = 0U;
+        trace_quiet_serial = quiet_serial;
+        trace_active = true;
+    }
+    kspin_unlock_irqrestore(&trace_lock, flags);
+    return ok;
+}
+
+void vga_trace_status(uint32_t *size, uint32_t *overwritten, bool *active) {
+    uint32_t flags = kspin_lock_irqsave(&trace_lock);
+    if (size) *size = trace_size;
+    if (overwritten) *overwritten = trace_overwritten;
+    if (active) *active = trace_active;
+    kspin_unlock_irqrestore(&trace_lock, flags);
+}
+
+bool vga_trace_save(const char *path, uint32_t *size, uint32_t *overwritten) {
+    uint32_t flags, count, lost, first, offset = 0U;
+    int fd;
+    bool ok = true;
+    if (!path || !path[0]) return false;
+    flags = kspin_lock_irqsave(&trace_lock);
+    if (trace_exporting) { kspin_unlock_irqrestore(&trace_lock, flags); return false; }
+    trace_exporting = true;
+    trace_active = false;
+    count = trace_size;
+    lost = trace_overwritten;
+    first = (trace_head + VGA_TRACE_CAPACITY - count) % VGA_TRACE_CAPACITY;
+    kspin_unlock_irqrestore(&trace_lock, flags);
+    fd = vfs_open(path, VFS_O_WRONLY | VFS_O_CREATE | VFS_O_EXCL);
+    if (fd < 0) ok = false;
+    while (ok && offset < count) {
+        uint32_t index = (first + offset) % VGA_TRACE_CAPACITY;
+        uint32_t chunk = VGA_TRACE_CAPACITY - index;
+        if (chunk > count - offset) chunk = count - offset;
+        int written = vfs_write(fd, trace_log + index, chunk);
+        if (written <= 0 || (uint32_t)written > chunk) ok = false;
+        else offset += (uint32_t)written;
+    }
+    if (fd >= 0 && !vfs_close(fd)) ok = false;
+    flags = kspin_lock_irqsave(&trace_lock);
+    trace_exporting = false;
+    kspin_unlock_irqrestore(&trace_lock, flags);
+    if (size) *size = count;
+    if (overwritten) *overwritten = lost;
+    return ok;
+}
 
 static void com1_log_capture(char c) {
     uint32_t position = com1_log_length;
@@ -85,6 +204,7 @@ static void serial_putchar(char c) {
 
     /* Capturar antes de tocar el UART: el log funciona aun sin puerto serie. */
     com1_log_capture(c);
+    if (trace_capture(c)) return;
     if (unavailable) return;
     if (!initialized) {
         outb(0x3F8 + 1, 0x00);
@@ -170,6 +290,15 @@ void vga_clear(void) {
     }
     if (clear_sink && output_route != 0U &&
         task_current_console_route() == output_route) {
+        if(task_current_process_id()!=output_route) {
+            uint32_t flags=kspin_lock_irqsave(&console_output_lock);
+            console_output_tail=console_output_head;
+            console_output_clear_pending=true;
+            console_output_dropped=0;
+            kspin_unlock_irqrestore(&console_output_lock,flags);
+            return;
+        }
+        vga_console_output_drain();
         clear_sink(output_context);
         return;
     }
@@ -220,6 +349,11 @@ void vga_putchar(char c) {
          * Mantener el sink visual, pero espejar el mismo byte por COM1 para
          * que -serial stdio vea errores de gcc/make sin depender del scroll. */
         serial_putchar(c);
+        if(task_current_process_id()!=output_route) {
+            vga_console_output_defer(c);
+            return;
+        }
+        vga_console_output_drain();
         output_sink(c, output_context);
         return;
     }
@@ -311,6 +445,9 @@ int32_t vga_console_input_read(char *buffer, uint32_t length) {
 void vga_set_output_sink(vga_output_char_t output,
                          vga_output_clear_t clear,
                          void *context) {
+    uint32_t flags=kspin_lock_irqsave(&console_output_lock);
+    console_output_head=console_output_tail=console_output_dropped=0;
+    console_output_clear_pending=false;
     output_sink = output;
     clear_sink = clear;
     output_context = context;
@@ -322,6 +459,7 @@ void vga_set_output_sink(vga_output_char_t output,
         output_route = 0;
         task_set_current_console_route(0);
     }
+    kspin_unlock_irqrestore(&console_output_lock,flags);
 }
 
 void vga_puts(const char *s) {

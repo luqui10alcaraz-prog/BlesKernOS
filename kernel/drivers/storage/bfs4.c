@@ -60,6 +60,7 @@ typedef struct {
      * checkpoint that mount as clean; a fresh mount must validate the disk. */
     bool write_failed;
     uint32_t tx_depth, journal_sequence, journal_epoch, journal_count;
+    uint32_t journal_sectors;
     uint32_t journal_targets[120];
     bool journal_ready, journal_active;
 } bfs4_volume_t;
@@ -108,27 +109,84 @@ typedef struct {
 } bfs4_cache_entry_t;
 static bfs4_cache_entry_t *g_cache;
 static uint32_t g_cache_slots, g_cache_age, g_cache_generation;
+static bool g_cache_boot_deferred, g_cache_recovery;
 static kspinlock_t g_cache_lock = KSPINLOCK_INITIALIZER;
 /* Serialized by g_bfs_lock. Small demand-page reads can share one disk
  * command without exposing the speculative bytes to the caller. */
 static uint8_t *g_read_ahead;
 #define BFS4_READ_AHEAD_BLOCKS 16U
+/* Hints only: g_bfs_lock serializes these, and no file data depends on them. */
+static bfs4_volume_t *g_partial_seq_volume;
+static uint32_t g_partial_seq_inode, g_partial_seq_next;
 
 static void bfs4_cache_init(void) {
-    if (g_cache) return;
+    if (g_cache || g_cache_boot_deferred) return;
     uint32_t ram = mm_total_bytes();
-    uint32_t slots = ram >= 128U * 1024U * 1024U ? 2048U :
+    uint32_t slots = ram >= 128U * 1024U * 1024U ? (g_cache_recovery ? 1024U : 2048U) :
                      ram >= 64U * 1024U * 1024U ? 512U :
                      ram >= 48U * 1024U * 1024U ? 256U : 64U;
     bfs4_cache_entry_t *created = kzalloc(slots * sizeof(*created));
     if (!created) return;
     (void)mm_set_allocation_owner(created, 0U);
+    (void)mm_set_allocation_subsystem(created, MM_SUBSYSTEM_VFS);
     uint32_t irq = kspin_lock_irqsave(&g_cache_lock);
     if (!g_cache) { g_cache = created; g_cache_slots = slots; created = NULL; }
     kspin_unlock_irqrestore(&g_cache_lock, irq);
     if (created) kfree(created);
     kprintf("[BFS4:CACHE] slots=%u bytes=%u\n",g_cache_slots,
             g_cache_slots*(uint32_t)sizeof(*g_cache));
+}
+
+void bfs4_cache_defer_boot(void) {
+    BFS4_GUARD;
+    g_cache_boot_deferred = true;
+}
+
+void bfs4_cache_complete_boot(bool recovery) {
+    BFS4_GUARD;
+    g_cache_boot_deferred = false;
+    g_cache_recovery = recovery;
+    for (uint32_t i = 0; i < sizeof(g_bfs) / sizeof(*g_bfs); ++i) {
+        if (g_bfs[i].ready) {
+            bfs4_cache_init();
+            break;
+        }
+    }
+}
+
+uint32_t bfs4_cache_reclaim(size_t needed) {
+    uint32_t irq;
+    if (!kspin_try_lock_irqsave(&g_cache_lock, &irq)) return 0U;
+    uint32_t old_slots = g_cache_slots;
+    uint32_t slots = old_slots;
+    uint32_t released = 0U;
+    uint32_t floor = 512U;
+#if BLESK_WINE_LOW_RAM_EXPERIMENT
+    /* Read cache only; shrinking never discards dirty filesystem state.
+     * Trial a smaller floor under heap pressure on the 64 MiB profile. */
+    if(mm_physical_top()>=56U*1024U*1024U && mm_physical_top()<72U*1024U*1024U)
+        floor=64U;
+#endif
+    while (slots > floor && released < needed) {
+        slots /= 2U;
+        released = (old_slots - slots) * (uint32_t)sizeof(*g_cache);
+    }
+    if (released) {
+        /* Shrink the heap block in place. Retained sets still hash to
+         * their old offsets. Discard publications from the old geometry. */
+        bfs4_cache_entry_t *smaller = krealloc(g_cache, slots * sizeof(*smaller));
+        if (smaller) {
+            g_cache = smaller;
+            g_cache_slots = slots;
+            ++g_cache_generation;
+        } else {
+            released = 0U;
+        }
+    }
+    kspin_unlock_irqrestore(&g_cache_lock, irq);
+    if (released) kprintf("[BFS4:CACHE] pressure old_slots=%u slots=%u released=%u\n",
+                          old_slots, slots, released);
+    return released;
 }
 
 static uint32_t bfs4_cache_base(const bfs4_volume_t *v, uint32_t block) {
@@ -309,7 +367,11 @@ static bool bfs4_load_blocks(bfs4_volume_t *v, uint32_t first,
         if (run > 31U) run = 31U;
         if (!block_read(v->device, v->start_lba + (first + done) * 8U,
                         (uint8_t)(run * 8U),
-                        (uint8_t *)target + done * BFS4_BLOCK_SIZE)) return false;
+                        (uint8_t *)target + done * BFS4_BLOCK_SIZE)) {
+            kprintf("[BFS4:READ] fallo dev=%s lba=%u sectors=%u\n",
+                    v->device->name,v->start_lba+(first+done)*8U,run*8U);
+            return false;
+        }
         done += run;
     }
     return true;
@@ -347,6 +409,37 @@ static bool bfs4_write_bitmap_byte(bfs4_volume_t *v, bool inode, uint32_t index)
     uint8_t *map = inode ? v->inode_bitmap : v->block_bitmap;
     uint32_t start = inode ? v->super.inode_bitmap_start : v->super.block_bitmap_start;
     return bfs4_write_block(v, start + block, map + block * BFS4_BLOCK_SIZE);
+}
+
+/* The bitmap is already resident in RAM. Allocation and inode updates
+ * know the exact modified bit range. Journal and persist just its sectors,
+ * retaining the existing full-block path for nontransactional operations.
+ * Defrag reserve/rollback and extent freeing still use the original helper. */
+static bool bfs4_write_bitmap_span(bfs4_volume_t *v, bool inode,
+                                   uint32_t first, uint32_t count) {
+    uint32_t limit=inode?v->super.inode_count:v->super.total_blocks;
+    if(v->device->read_only || !count || first>=limit || count>limit-first)return false;
+    uint32_t last=first+count-1U;
+    if(!v->tx_depth) {
+        for(uint32_t b=first/32768U;b<=last/32768U;b++)
+            if(!bfs4_write_bitmap_byte(v,inode,b*32768U))return false;
+        return true;
+    }
+    if(!bfs4_begin_change(v))return false;
+    uint8_t *map=inode?v->inode_bitmap:v->block_bitmap;
+    uint32_t start=inode?v->super.inode_bitmap_start:v->super.block_bitmap_start;
+    uint32_t sector=first/4096U,final=last/4096U;
+    while(sector<=final) {
+        uint32_t run=8U-(sector&7U);
+        if(run>final-sector+1U)run=final-sector+1U;
+        uint32_t lba=v->start_lba+start*8U+sector;
+        if(!bfs4_journal_save(v,lba,run) ||
+           !block_write(v->device,lba,(uint8_t)run,map+sector*512U)) {
+            v->write_failed=true;return false;
+        }
+        sector+=run;
+    }
+    return true;
 }
 
 static bool bfs4_write_inode(bfs4_volume_t *v, uint32_t number) {
@@ -527,6 +620,15 @@ bool bfs4_format(block_device_t *dev, const char *label) {
     return block_write(dev, BFS4_BOOT_SECTORS, 8U, block);
 }
 
+static bool bfs4_mount_fail(bfs4_volume_t *v,block_device_t *dev,
+                             uint32_t partition,const char *stage) {
+    kprintf("[BFS4:MOUNT] fallo dev=%s partition=%u stage=%s sectors=%u readonly=%u\n",
+            dev?dev->name:"?",partition,stage,dev?dev->sector_count:0U,
+            dev?(uint32_t)dev->read_only:0U);
+    if (v) bfs4_release(v);
+    return false;
+}
+
 bool bfs4_mount(fat_fs_t *fs, block_device_t *dev, uint32_t partition_lba) {
     BFS4_GUARD;
     bfs4_super_t super;
@@ -537,27 +639,30 @@ bool bfs4_mount(fat_fs_t *fs, block_device_t *dev, uint32_t partition_lba) {
     for(uint32_t i=0;i<4U;i++)
         if(g_bfs[i].ready && g_bfs[i].device==dev &&
            g_bfs[i].partition_lba==partition_lba) {
-            if(g_bfs[i].write_failed)return false;
+            if(g_bfs[i].write_failed)return bfs4_mount_fail(NULL,dev,partition_lba,"previous-write");
             live=true;
         }
     if (!fs || !dev || dev->sector_size != 512U ||
         start < partition_lba || start + 8U < start ||
-        start + 8U > dev->sector_count ||
-        (!live && !bfs4_journal_recover(dev, partition_lba)) ||
-        !bfs4_read_super(dev, start, &super, &crc)) return false;
+        start + 8U > dev->sector_count)
+        return bfs4_mount_fail(NULL,dev,partition_lba,"bounds");
+    if (!live && !bfs4_journal_recover(dev,partition_lba))
+        return bfs4_mount_fail(NULL,dev,partition_lba,"journal");
+    if (!bfs4_read_super(dev,start,&super,&crc))
+        return bfs4_mount_fail(NULL,dev,partition_lba,"superblock");
     for (uint32_t i = 0; i < 4U; ++i)
         if (g_bfs[i].ready && g_bfs[i].device == dev &&
             g_bfs[i].partition_lba == partition_lba) { v = &g_bfs[i]; break; }
     if (!v) {
         for (uint32_t i = 0; i < 4U; ++i)
             if (!g_bfs[i].ready && !g_bfs[i].device) { v = &g_bfs[i]; break; }
-        if (!v) return false;
+        if (!v) return bfs4_mount_fail(NULL,dev,partition_lba,"volume-slots");
         v->device = dev;
         v->partition_lba = partition_lba;
         v->start_lba = start;
         v->super = super;
         v->super.crc = crc;
-        if (!bfs4_journal_load(v)) { bfs4_release(v); return false; }
+        if (!bfs4_journal_load(v)) return bfs4_mount_fail(v,dev,partition_lba,"journal-extent");
         v->block_bitmap = kmalloc(super.block_bitmap_blocks * BFS4_BLOCK_SIZE);
         v->inode_bitmap = kmalloc(super.inode_bitmap_blocks * BFS4_BLOCK_SIZE);
         v->inodes = kmalloc(super.inode_table_blocks * BFS4_BLOCK_SIZE);
@@ -568,14 +673,14 @@ bool bfs4_mount(fat_fs_t *fs, block_device_t *dev, uint32_t partition_lba) {
         v->child_next = kzalloc(super.inode_count * sizeof(uint32_t));
         if (!v->block_bitmap || !v->inode_bitmap || !v->inodes || !v->indirect_tables ||
             !v->hash_heads || !v->hash_next || !v->child_heads ||
-            !v->child_next) { bfs4_release(v); return false; }
+            !v->child_next) return bfs4_mount_fail(v,dev,partition_lba,"allocation");
         if (!bfs4_load_blocks(v, super.block_bitmap_start,
                               super.block_bitmap_blocks, v->block_bitmap) ||
             !bfs4_load_blocks(v, super.inode_bitmap_start,
                               super.inode_bitmap_blocks, v->inode_bitmap) ||
             !bfs4_load_blocks(v, super.inode_table_start,
                               super.inode_table_blocks, v->inodes)) {
-            bfs4_release(v); return false;
+            return bfs4_mount_fail(v,dev,partition_lba,"metadata-read");
         }
         for (uint32_t i = 1; i < super.inode_count; ++i) {
             if (!bfs4_bit(v->inode_bitmap, i)) continue;
@@ -588,19 +693,22 @@ bool bfs4_mount(fat_fs_t *fs, block_device_t *dev, uint32_t partition_lba) {
                          inode->parent > 0U && inode->parent < super.inode_count &&
                          inode->name[127] == 0;
             inode->crc = saved;
-            if (!valid) { bfs4_release(v); return false; }
+            if (!valid) {
+                kprintf("[BFS4:MOUNT] inode=%u stored_id=%u crc=%x\n",i,inode->id,saved);
+                return bfs4_mount_fail(v,dev,partition_lba,"inode-validation");
+            }
             if (i > 1U) bfs4_hash_insert(v, i);
         }
         if (!bfs4_bit(v->inode_bitmap, 1U) ||
             (v->inodes[1].mode & 0170000U) != BFS4_MODE_DIR) {
-            bfs4_release(v); return false;
+            return bfs4_mount_fail(v,dev,partition_lba,"root-inode");
         }
         for (uint32_t i = 2U; i < super.inode_count; ++i) {
             if (!bfs4_bit(v->inode_bitmap, i)) continue;
             uint32_t parent = v->inodes[i].parent;
             if (!bfs4_bit(v->inode_bitmap, parent) ||
                 (v->inodes[parent].mode & 0170000U) != BFS4_MODE_DIR) {
-                bfs4_release(v); return false;
+                return bfs4_mount_fail(v,dev,partition_lba,"inode-parent");
             }
         }
         v->allocation_hint = super.data_start;
@@ -624,20 +732,23 @@ bool bfs4_mount(fat_fs_t *fs, block_device_t *dev, uint32_t partition_lba) {
     if (!live && !v->swap_inode) {
         fat_check_report_t report;
         if (!bfs4_check(fs, &report)) {
-            bfs4_release(v);
-            return false;
+            return bfs4_mount_fail(v,dev,partition_lba,"check-allocation");
         }
         /* Only the final free-space checkpoint is stale. The full scan has
          * validated references and bitmaps; recomputing a counter changes
          * no allocation, extent or file contents. */
         if (v->super.state==BFS4_DIRTY && report.errors == 1U && report.free_clusters != v->super.free_blocks) {
             v->super.free_blocks = report.free_clusters;
-            if (!bfs4_check(fs, &report)) { bfs4_release(v); return false; }
+            if (!bfs4_check(fs, &report)) return bfs4_mount_fail(v,dev,partition_lba,"check-counter");
         }
-        if (report.errors) { bfs4_release(v); return false; }
+        if (report.errors) {
+            kprintf("[BFS4:MOUNT] errors=%u invalid_chains=%u directories=%u\n",
+                    report.errors,report.invalid_chains,report.directory_errors);
+            return bfs4_mount_fail(v,dev,partition_lba,"integrity");
+        }
         if (!dev->read_only && v->super.state==BFS4_DIRTY) {
             v->super.state = BFS4_CLEAN;
-            if (!bfs4_write_super(v)) { bfs4_release(v); return false; }
+            if (!bfs4_write_super(v)) return bfs4_mount_fail(v,dev,partition_lba,"clean-checkpoint-write");
         }
     }
     return true;
@@ -726,6 +837,20 @@ bool bfs4_list(const fat_fs_t *fs, const fat_dir_entry_t *dir,
     *count = found;
     return true;
 }
+bool bfs4_list_page(const fat_fs_t *fs,const fat_dir_entry_t *dir,uint32_t start,
+                    fat_dir_entry_t *entries,uint32_t capacity,uint32_t *count,bool *more) {
+    BFS4_GUARD;
+    bfs4_volume_t *v=bfs4_volume(fs);
+    uint32_t parent=dir ? dir->first_cluster : 1U,found=0,index=0;
+    if(!v || !entries || !count || !more || !capacity || parent>=v->super.inode_count ||
+       (v->inodes[parent].mode&0170000U)!=BFS4_MODE_DIR)return false;
+    uint32_t child=v->child_heads[parent];
+    while(child && index<start){child=v->child_next[child];index++;}
+    while(child && found<capacity) {
+        bfs4_entry(&v->inodes[child],&entries[found++]);child=v->child_next[child];
+    }
+    *count=found;*more=child!=0;return true;
+}
 
 static bfs4_extent_t *bfs4_indirect_table(bfs4_volume_t *v,
                                            bfs4_inode_t *inode) {
@@ -770,6 +895,31 @@ static uint32_t bfs4_map(bfs4_volume_t *v, bfs4_inode_t *inode,
     return 0;
 }
 
+bfs4_read_snapshot_t bfs4_read_snapshot_begin(const fat_fs_t *fs,
+                                              const fat_dir_entry_t *entry) {
+    bool nested = kmutex_depth_owned(&g_bfs_lock, klock_current_owner_token()) != 0U;
+    if (!nested) kmutex_lock(&g_bfs_lock);
+    bfs4_volume_t *v = bfs4_volume(fs);
+    uint32_t number = entry ? entry->first_cluster : 0U;
+    bool valid = v && entry && !entry->is_directory && number &&
+        number != v->swap_inode && number < v->super.inode_count &&
+        bfs4_bit(v->inode_bitmap, number);
+    if (valid) {
+        const bfs4_inode_t *inode = &v->inodes[number];
+        valid = (inode->mode & 0170000U) != BFS4_MODE_DIR &&
+            inode->size == entry->size && bfs4_equal(inode->name, entry->name);
+    }
+    if (!valid) {
+        if (!nested) kmutex_unlock(&g_bfs_lock);
+        return BFS4_READ_SNAPSHOT_INVALID;
+    }
+    return nested ? BFS4_READ_SNAPSHOT_NESTED : BFS4_READ_SNAPSHOT_PINNED;
+}
+
+void bfs4_read_snapshot_end(void) {
+    kmutex_unlock(&g_bfs_lock);
+}
+
 bool bfs4_read(const fat_fs_t *fs, const fat_dir_entry_t *entry,
                uint32_t offset, void *buffer, uint32_t length, uint32_t *done) {
     BFS4_GUARD;
@@ -786,6 +936,8 @@ bool bfs4_read(const fat_fs_t *fs, const fat_dir_entry_t *entry,
     if ((inode->mode & 0170000U) == BFS4_MODE_DIR) return false;
     if (offset >= inode->size) return true;
     if (length > inode->size - offset) length = (uint32_t)(inode->size - offset);
+    bool sequential = g_partial_seq_volume == v &&
+                      g_partial_seq_inode == number && g_partial_seq_next == offset;
     while (total < length) {
         uint32_t position = offset + total;
         uint32_t block = bfs4_map(v, inode, position / BFS4_BLOCK_SIZE);
@@ -798,14 +950,20 @@ bool bfs4_read(const fat_fs_t *fs, const fat_dir_entry_t *entry,
             while (run < 31U && length - total >= (run + 1U) * BFS4_BLOCK_SIZE &&
                    bfs4_map(v, inode, position / BFS4_BLOCK_SIZE + run) == block + run)
                 ++run;
-            bool cached = true;
-            for (uint32_t i = 0; i < run; ++i)
-                if (!bfs4_cache_lookup(v, block + i,
-                                       (uint8_t *)buffer + total + i * BFS4_BLOCK_SIZE)) {
-                    cached = false;
-                    break;
-                }
-            if (!cached) {
+            uint32_t hits = 0U;
+            while (hits < run && bfs4_cache_lookup(v, block + hits,
+                       (uint8_t *)buffer + total + hits * BFS4_BLOCK_SIZE))
+                ++hits;
+            if (hits == run) {
+                total += run * BFS4_BLOCK_SIZE;
+                continue;
+            }
+            /* Keep the cache hits already copied into the destination. */
+            total += hits * BFS4_BLOCK_SIZE;
+            position += hits * BFS4_BLOCK_SIZE;
+            block += hits;
+            run -= hits;
+            {
                 uint32_t epoch = bfs4_cache_epoch();
                 uint32_t fetch = run;
                 void *target = (uint8_t *)buffer + total;
@@ -844,14 +1002,45 @@ bool bfs4_read(const fat_fs_t *fs, const fat_dir_entry_t *entry,
         } else {
             if (!bfs4_cache_lookup(v, block, scratch)) {
                 uint32_t epoch = bfs4_cache_epoch();
-                if (!bfs4_read_block(v, block, scratch)) return false;
-                bfs4_cache_publish(v, block, scratch, epoch);
+                bool prefetched = false;
+                /* Only after contiguous calls, at a block boundary, on USB:
+                 * random/unaligned probes keep the one-block demand path. */
+                if (sequential && local == 0U && g_cache &&
+                    v->device->type == BLOCK_DEVICE_USB &&
+                    mm_total_bytes() >= 128U * 1024U * 1024U) {
+                    uint32_t fetch = 1U;
+                    while (fetch < BFS4_READ_AHEAD_BLOCKS &&
+                           (uint64_t)position / BFS4_BLOCK_SIZE + fetch <
+                               inode->size / BFS4_BLOCK_SIZE &&
+                           bfs4_map(v, inode, position / BFS4_BLOCK_SIZE + fetch) == block + fetch)
+                        ++fetch;
+                    if (fetch > 1U && !g_read_ahead) {
+                        g_read_ahead = kmalloc(BFS4_READ_AHEAD_BLOCKS * BFS4_BLOCK_SIZE);
+                        if (g_read_ahead) (void)mm_set_allocation_owner(g_read_ahead, 0U);
+                    }
+                    if (fetch > 1U && g_read_ahead &&
+                        block_read(v->device, v->start_lba + block * 8U,
+                                   (uint8_t)(fetch * 8U), g_read_ahead)) {
+                        for (uint32_t i=0; i<fetch; ++i)
+                            bfs4_cache_publish(v, block+i,
+                                g_read_ahead+i*BFS4_BLOCK_SIZE, epoch);
+                        kmemcpy(scratch, g_read_ahead, BFS4_BLOCK_SIZE);
+                        prefetched = true;
+                    }
+                }
+                if (!prefetched) {
+                    if (!bfs4_read_block(v, block, scratch)) return false;
+                    bfs4_cache_publish(v, block, scratch, epoch);
+                }
             }
             kmemcpy((uint8_t *)buffer + total, scratch + local, chunk);
         }
         total += chunk;
     }
     *done = total;
+    g_partial_seq_volume = v;
+    g_partial_seq_inode = number;
+    g_partial_seq_next = offset + total;
     return true;
 }
 
@@ -867,11 +1056,10 @@ static uint32_t bfs4_allocate_blocks(bfs4_volume_t *v, uint32_t count) {
             if (++run == count) {
                 uint32_t first = i + 1U - count;
                 for (uint32_t j = first; j <= i; ++j) bfs4_set_bit(v->block_bitmap, j, true);
-                for (uint32_t j = first / 32768U; j <= i / 32768U; ++j)
-                    if (!bfs4_write_bitmap_byte(v, false, j * 32768U)) {
-                        for (uint32_t k = first; k <= i; ++k) bfs4_set_bit(v->block_bitmap, k, false);
-                        return 0;
-                    }
+                if (!bfs4_write_bitmap_span(v, false, first, count)) {
+                    for (uint32_t k = first; k <= i; ++k) bfs4_set_bit(v->block_bitmap, k, false);
+                    return 0;
+                }
                 v->super.free_blocks -= count;
                 v->allocation_hint = i + 1U < v->super.total_blocks ? i + 1U : v->super.data_start;
                 return first;
@@ -943,7 +1131,7 @@ static uint32_t bfs4_alloc_inode(bfs4_volume_t *v) {
         for (uint32_t i = low; i < high; ++i) {
             if (bfs4_bit(v->inode_bitmap, i)) continue;
             bfs4_set_bit(v->inode_bitmap, i, true);
-            if (!bfs4_write_bitmap_byte(v, true, i)) {
+            if (!bfs4_write_bitmap_span(v, true, i, 1U)) {
                 bfs4_set_bit(v->inode_bitmap, i, false);
                 return 0;
             }
@@ -1130,7 +1318,7 @@ static bool bfs4_remove_impl(fat_fs_t *fs, const char *path) {
     kmemset(inode, 0, sizeof(*inode));
     if (!bfs4_write_inode(v, number)) return false;
     bfs4_set_bit(v->inode_bitmap, number, false);
-    if (!bfs4_write_bitmap_byte(v, true, number)) return false;
+    if (!bfs4_write_bitmap_span(v, true, number, 1U)) return false;
     if (number < v->inode_hint) v->inode_hint = number;
     return bfs4_write_super(v);
 }

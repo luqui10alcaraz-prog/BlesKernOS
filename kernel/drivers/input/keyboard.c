@@ -4,6 +4,7 @@
 #include "../../include/pic.h"
 #include "../../include/vga.h"
 #include "../../include/idt.h"
+#include "../../include/vision_ipc.h"
 
 #define KBD_BUF_SIZE 256
 static char kbd_buffer[KBD_BUF_SIZE];
@@ -67,17 +68,20 @@ static char buf_pop(void) {
 }
 
 static void evt_push(uint8_t key, bool pressed) {
+    bool queued=false;
     cli();
     if (!evt_full()) {
         kbd_events[kbd_evt_head].key = key;
         kbd_events[kbd_evt_head].pressed = pressed;
         kbd_evt_head = (kbd_evt_head + 1) % KBD_BUF_SIZE;
+        queued=true;
     }
     if (!app_evt_full()) {
         kbd_app_events[kbd_app_head].key = key;
         kbd_app_events[kbd_app_head].pressed = pressed;
         kbd_app_head = (kbd_app_head + 1) % KBD_BUF_SIZE;
     }
+    if(queued)vision_ipc_notify_work();
     sti();
 }
 

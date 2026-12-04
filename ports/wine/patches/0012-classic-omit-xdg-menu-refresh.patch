@@ -1,0 +1,29 @@
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -1099,7 +1099,6 @@
+ ErrorControl=1
+ 
+ [Services]
+-HKLM,%CurrentVersion%\RunServices,"winemenubuilder",2,"%11%\winemenubuilder.exe -a -r"
+ HKLM,"System\CurrentControlSet\Services\Dnscache\Parameters",,16
+ HKLM,"System\CurrentControlSet\Services\Eventlog\Application",,16
+ HKLM,"System\CurrentControlSet\Services\Eventlog\System","Sources",0x10000,""
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1285,6 +1285,16 @@ static void process_run_key( HKEY key, const WCHAR *keyname, BOOL delete, BOOL synchronous )
+             WINE_ERR( "Incorrect type of value %lu (%lu).\n", i, type );
+             continue;
+         }
++        if (!wcsicmp( keyname, L"RunServices" ) && !wcsicmp( value, L"winemenubuilder" ))
++        {
++            static const WCHAR refresh[] = L"C:\\windows\\system32\\winemenubuilder.exe -a -r";
++            if (len_data == sizeof(refresh) && !wcsnicmp( cmdline, refresh, ARRAY_SIZE(refresh) ))
++            {
++                WINE_TRACE( "Skipping Wine's default XDG menu refresh.\n" );
++                continue;
++            }
++        }
++
+         if (runCmd( cmdline, NULL, synchronous, FALSE ) == INVALID_RUNCMD_RETURN)
+         {
+             WINE_ERR( "Error running cmd %s (%lu).\n", wine_dbgstr_w(cmdline), GetLastError() );

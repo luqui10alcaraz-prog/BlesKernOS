@@ -26,6 +26,14 @@
 
 static int blesInputType;
 static int blesInputFd = -1;
+void BlesWarpPointer(int x, int y)
+{
+    FbdevPriv *priv = kdCardInfo ? kdCardInfo->driver : NULL;
+    bles_gfx_pointer_t pointer = {x, y};
+    if (priv && priv->fd >= 0)
+        syscall(SYS_ioctl, priv->fd, BLES_GFX_WARP_POINTER, &pointer);
+}
+
 static void BlesPoll(void);
 static void BlesReadInput(int fd, void *closure)
 {

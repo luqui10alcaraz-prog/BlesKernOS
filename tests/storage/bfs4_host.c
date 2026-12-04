@@ -30,14 +30,22 @@ bool block_write(block_device_t *dev, uint32_t lba, uint8_t count, const void *b
 }
 void *kmalloc(size_t n) { return malloc(n); }
 void *kzalloc(size_t n) { return calloc(1, n); }
+void *krealloc(void *p, size_t n) { return realloc(p, n); }
 uint32_t mm_total_bytes(void) { return 512U * 1024U * 1024U; }
 bool mm_set_allocation_owner(void *p, uint32_t owner) { (void)p; (void)owner; return true; }
+bool mm_set_allocation_subsystem(void *p, uint8_t subsystem) { (void)p; (void)subsystem; return true; }
 uint32_t kspin_lock_irqsave(kspinlock_t *lock) { (void)lock; return 0; }
+bool kspin_try_lock_irqsave(kspinlock_t *lock, uint32_t *flags) {
+    *flags = kspin_lock_irqsave(lock);
+    return true;
+}
 void kspin_unlock_irqrestore(kspinlock_t *lock, uint32_t flags) {
     (void)lock; (void)flags;
 }
 void kmutex_lock(kmutex_t *lock){(void)lock;}
 void kmutex_unlock(kmutex_t *lock){(void)lock;}
+uint32_t klock_current_owner_token(void){return 1U;}
+uint16_t kmutex_depth_owned(const kmutex_t *lock,uint32_t owner){(void)lock;(void)owner;return 0U;}
 void kfree(void *p) { free(p); }
 void *kmemset(void *p, int c, size_t n) { return memset(p, c, n); }
 void *kmemcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }

@@ -1,3 +1,4 @@
+#include "../sdk/include/bleskernos_version.h"
 #include "../kernel/include/api.h"
 #include "../kernel/include/network.h"
 #include "../kernel/include/perfmon.h"
@@ -6,10 +7,15 @@
 #include "../kernel/include/recovery_console.h"
 #include "../kernel/include/vga.h"
 #include "../kernel/include/memory.h"
+#include "../kernel/include/pager.h"
+#include "../kernel/include/pit.h"
+#include "../kernel/include/swap.h"
 #include "../kernel/include/pci.h"
 #include "../kernel/include/block.h"
 #include "../kernel/include/usb_storage.h"
 #include "../kernel/include/vfs.h"
+#include "../kernel/include/gfx.h"
+#include "../kernel/include/gfx3d.h"
 
 #define SHELL_ALIAS_MAX 16
 #define SHELL_VAR_MAX 16
@@ -269,7 +275,7 @@ static int cmd_echo(int argc, char **argv) {
 }
 
 static int cmd_ver(int argc UNUSED, char **argv UNUSED) {
-    kprintf("BlesKernOS 0.9 - Shell 1.2 - API %u\n", bk_sys_api_version());
+    kprintf("BlesKernOS " BLESKERNOS_VERSION " - Shell 1.2 - API %u\n", bk_sys_api_version());
     return 0;
 }
 
@@ -368,6 +374,74 @@ static int cmd_savecom1(int argc, char **argv) {
         kprintf("savecom1: AVISO: el buffer se lleno; %u bytes finales se perdieron\n",
                 dropped);
     return 0;
+}
+
+static void winelog_sample(const char *label) {
+    perfmon_snapshot_t perf;
+    pager_diag_t pager;
+    swap_stats_t swap;
+    kprintf("[WDIAG] %s tick=%u hz=%u\n", label, pit_get_ticks(), pit_get_frequency_hz());
+    if (perfmon_enabled() && perfmon_capture_snapshot(&perf, false)) {
+        kprintf("[WDIAG:CPU] elapsed_ms=%u busy_ticks=%u ticks=%u switches=%u tsc_mhz=%u "
+                "irq_total=%u irq14=%u irq15=%u frames=%u present_max_us=%u\n",
+                perf.elapsed_ms, perf.scheduler_busy_ticks, perf.scheduler_ticks,
+                perf.scheduler_switches, perf.tsc_mhz, perf.irq_total,
+                perf.irq[14], perf.irq[15], perf.gui_frames, perf.present_max_us);
+        kprintf("[WDIAG:SERVER] cpu_ticks=%u block_calls=%u block_us=%u ipc_waits=%u ipc_us=%u block_lock_us_system=%u\n",
+                perf.wineserver_cpu_ticks, perf.wineserver_io_calls, perf.wineserver_io_us,
+                perf.wineserver_ipc_calls, perf.wineserver_ipc_us, perf.block_lock_us);
+        for (uint32_t type = 1; type < PERFMON_IO_TYPE_COUNT; type++) {
+            const perfmon_io_snapshot_t *io = &perf.io[type];
+            if (!io->read_calls && !io->write_calls) continue;
+            kprintf("[WDIAG:IO] type=%u reads=%u read_sectors=%u read_avg_us=%u read_max_us=%u "
+                    "read_err=%u writes=%u write_sectors=%u write_avg_us=%u write_max_us=%u write_err=%u\n",
+                    type, io->read_calls, io->read_sectors, io->read_average_us, io->read_max_us,
+                    io->read_failures, io->write_calls, io->write_sectors, io->write_average_us,
+                    io->write_max_us, io->write_failures);
+        }
+    } else kprintf("[WDIAG:CPU] unavailable\n");
+    if (pager_diag_try_snapshot(&pager))
+        kprintf("[WDIAG:PAGER] faults=%u evictions=%u failures=%u file_hits=%u file_misses=%u released=%u\n",
+                pager.faults, pager.evictions, pager.failures, pager.file_hits, pager.file_misses, pager.file_released);
+    else kprintf("[WDIAG:PAGER] busy\n");
+    if (swap_try_stats(&swap))
+        kprintf("[WDIAG:SWAP] enabled=%u used=%u reads=%u writes=%u errors=%u\n",
+                swap.enabled, swap.used, swap.reads, swap.writes, swap.io_errors);
+    else kprintf("[WDIAG:SWAP] busy\n");
+    kprintf("[WDIAG:END] %s\n", label);
+}
+
+static int cmd_winelog(int argc, char **argv) {
+    uint32_t size = 0U, overwritten = 0U;
+    bool active = false;
+    if ((argc == 2 || (argc == 3 && !bk_runtime_strcmp(argv[2], "quiet"))) &&
+        !bk_runtime_strcmp(argv[1], "start")) {
+        bool quiet = argc == 3;
+        if (!vga_trace_start(quiet)) { kprintf("winelog: exportacion en curso\n"); return 1; }
+        kprintf("winelog: captura circular iniciada (64 KiB)%s\n",
+                quiet ? "; COM1 silenciado hasta exportar" : "");
+        return 0;
+    }
+    if (argc == 2 && !bk_runtime_strcmp(argv[1], "status")) {
+        vga_trace_status(&size, &overwritten, &active);
+        kprintf("winelog: activo=%u bytes=%u sobrescritos=%u\n", active, size, overwritten);
+        return 0;
+    }
+    if (argc == 3 && !bk_runtime_strcmp(argv[1], "sample")) {
+        winelog_sample(argv[2]);
+        return 0;
+    }
+    if (argc == 3 && !bk_runtime_strcmp(argv[1], "save")) {
+        if (!vga_trace_save(argv[2], &size, &overwritten)) {
+            kprintf("winelog: exportacion fallida; use un archivo nuevo, captura conservada\n");
+            return 1;
+        }
+        kprintf("winelog: %u bytes guardados en %s; %u bytes anteriores sobrescritos\n",
+                size, argv[2], overwritten);
+        return 0;
+    }
+    kprintf("Uso: winelog start [quiet] | winelog status | winelog sample etiqueta | winelog save archivo-nuevo.txt\n");
+    return 2;
 }
 
 static int cmd_exit(int argc UNUSED, char **argv UNUSED) {
@@ -651,6 +725,10 @@ static int cmd_http_get(int argc, char **argv) {
 static int cmd_net(int argc, char **argv) {
     if (argc < 2 || bk_runtime_strcmp(argv[1], "info") == 0)
         return cmd_ipconfig(0, NULL);
+    if (bk_runtime_strcmp(argv[1], "diag") == 0) {
+        if (!netdev_diagnostic()) { kprintf("Diagnostico del controlador no disponible.\n"); return 1; }
+        return cmd_ipconfig(0, NULL);
+    }
     if (bk_runtime_strcmp(argv[1], "dhcp") == 0) {
         kprintf("Solicitando configuracion DHCP...\n");
         if (!network_dhcp(10000U)) {
@@ -672,7 +750,7 @@ static int cmd_net(int argc, char **argv) {
         }
         return network_configure(ip, mask, gateway, dns) ? 0 : 1;
     }
-    kprintf("Uso: net [info|dhcp|test [nombre]|static <ip> <mascara> <gateway> <dns>]\n");
+    kprintf("Uso: net [info|diag|dhcp|test [nombre]|static <ip> <mascara> <gateway> <dns>]\n");
     return 1;
 }
 
@@ -686,7 +764,7 @@ bool shell_take_exit_request(void) {
  * reason for entering recovery can be a missing/incorrect root volume. */
 static int cmd_recovery_help(int argc UNUSED, char **argv UNUSED) {
     kprintf("Recovery builtins (available without files):\n");
-    kprintf("  help  bootlog [lines]  root  disks  pci  mem  usbdiag\n");
+    kprintf("  help  bootlog [lines]  root  disks  pci  meminfo  usbdiag\n");
     kprintf("  echo  pwd  cd  clear  ver  history  exit\n");
     kprintf("External commands require /SYSTEM/COMMANDS/*.BEX.\n");
     return 0;
@@ -734,7 +812,71 @@ static int cmd_recovery_bootlog(int argc, char **argv) {
     return 0;
 }
 
-static int cmd_recovery_mem(int argc UNUSED, char **argv UNUSED) {
+static int cmd_recovery_mem(int argc, char **argv) {
+    if (argc == 2 && !kstrcmp(argv[1], "-k")) {
+        mm_subsystem_usage_t usage[MM_SUBSYSTEM_COUNT];
+        static const char *const names[] = {
+            "other", "gui", "vfs", "vm", "process", "audio", "network", "driver"
+        };
+        mm_get_subsystem_usage(usage);
+        kprintf("Payload del heap en bytes, por etiqueta del asignador:\n");
+        for (uint32_t i = 0; i < MM_SUBSYSTEM_COUNT; ++i)
+            kprintf("  %s bytes=%u bloques=%u\n", names[i], usage[i].bytes, usage[i].blocks);
+        return 0;
+    }
+    if (argc == 2 && !kstrcmp(argv[1], "-c")) {
+        uint32_t entries, bytes, released, peak, handles, private_fds;
+        vfs_cache_perf(&entries, &bytes, &released, &peak, &handles, &private_fds);
+        kprintf("VFS: entradas=%u bytes=%u expulsiones=%u handles=%u pico=%u privados=%u\n",
+                entries, bytes, released, handles, peak, private_fds);
+        pager_file_cache_perf(&entries, &bytes, &released);
+        kprintf("Paginador: fuentes=%u bytes=%u paginas liberadas=%u\n", entries, bytes, released);
+        kprintf("Los contadores de cache son vistas independientes.\n");
+        return 0;
+    }
+    if (argc == 3 && !kstrcmp(argv[1], "-p")) {
+        uint32_t pid = 0;
+        const char *arg = argv[2];
+        for (; *arg >= '0' && *arg <= '9'; ++arg) {
+            uint32_t digit = (uint32_t)(*arg - '0');
+            if (pid > (0xFFFFFFFFU - digit) / 10U) break;
+            pid = pid * 10U + digit;
+        }
+        if (pid && !*arg) {
+            uint32_t mapped, resident, writable, cow, tables;
+            if (!paging_memory_pages(pid, &mapped, &resident, &writable, &cow, &tables)) {
+                kprintf("PID %u: memoria insuficiente para la consulta.\n", pid);
+                return 1;
+            }
+            uint32_t owned_heap = mm_get_process_usage(pid);
+            bool found = tables != 0;
+            for (uint32_t index = 0; !found && index < TASK_MAX; ++index) {
+                const task_t *task = task_get(index);
+                if (!task) break;
+                found = task->process_id == pid;
+            }
+            if (!found) {
+                kprintf("PID %u: proceso no encontrado.\n", pid);
+                return 1;
+            }
+            pager_stats_t stats;
+            pager_stats(pid, &stats);
+            kprintf("PID %u: heap propio=%u B. Vistas (paginas de 4 KiB):\n",
+                    pid, owned_heap);
+            kprintf("  mapeadas=%u residentes=%u escribibles=%u COW=%u tablas=%u\n",
+                    mapped, resident, writable, cow, tables);
+            kprintf("  pager virtual=%u anonimas=%u archivo privado=%u archivo limpio=%u prestadas=%u swap=%u\n",
+                    stats.virtual_pages, stats.anonymous_pages, stats.file_private_pages,
+                    stats.file_clean_pages, stats.borrowed_pages, stats.swapped_pages);
+            kprintf("Las vistas residentes pueden compartir marcos con otros PID.\n");
+            return 0;
+        }
+    }
+    if (argc != 1) {
+        kprintf("Uso: meminfo [-p PID | -k | -c]\n");
+        return 1;
+    }
+    uint32_t heap_pages, vm_pages;
     heap_info_t h;
     system_memory_info_t m;
     mm_get_info(&h);
@@ -746,6 +888,10 @@ static int cmd_recovery_mem(int argc UNUSED, char **argv UNUSED) {
     kprintf("[MEM] Heap used=%u KiB free=%u KiB\n",
             (uint32_t)(h.used_bytes / 1024U),
             (uint32_t)(h.free_bytes / 1024U));
+    kprintf("[MEM] Capacidad fuera de los asignadores: %u KiB\n",
+            (uint32_t)(m.reserved_bytes / 1024U));
+    mm_resident_pages(&heap_pages, &vm_pages);
+    kprintf("[MEM] Paginas fisicas asignadas: heap=%u pool_vm=%u\n", heap_pages, vm_pages);
     return 0;
 }
 
@@ -801,13 +947,73 @@ static int cmd_recovery_usbdiag(int argc UNUSED, char **argv UNUSED) {
     return 0;
 }
 
+/* Available in the actual linked shell, including recovery without disk tools.
+ * These tests submit through the public interfaces, not private Intel handles. */
+#include "gfxdiag_bench.inc"
+static int cmd_gfxdiag(int argc,char **argv) {
+    if(argc>1 && bk_runtime_strcmp(argv[1],"bench")==0)return gfxdiag_bench();
+    if(argc>1 && bk_runtime_strcmp(argv[1],"test")==0) {
+        uint32_t fence=0;
+        bool ok=gfx3d_selftest(&fence);
+        if(ok && fence)ok=gfx3d_wait_fence(fence);
+        kprintf("[GFXDIAG] offscreen triangle/depth/blend %s fence=%u\n",ok?"PASS":"FAIL/unavailable",fence);
+        return ok?0:1;
+    }
+    if(argc>1 && bk_runtime_strcmp(argv[1],"reset")==0) {
+        gfx3d_reset();kprintf("[GFXDIAG] 3D reset; next use probes again\n");return 0;
+    }
+    if(argc>1 && bk_runtime_strcmp(argv[1],"surface")==0) {
+        const gfx_info_t *info=gfx_get_info();
+        uint32_t handle=0,fence=0;
+        if(!info || info->width<192 || info->height<160)return 1;
+        uint32_t *pixels=kmalloc(96U*64U*4U);
+        if(!pixels)return 1;
+        for(uint32_t y=0;y<64;y++)for(uint32_t x=0;x<96;x++)
+            pixels[y*96U+x]=((x/8U+y/8U)&1U)?0xFFFFFFFFU:0xFF0060C0U;
+        bool ok=gfx_surface_create(96,64,&handle) &&
+            gfx_surface_upload(handle,pixels,96,NULL) &&
+            gfx_surface_blit(handle,0,0,64,64,96,64,&fence);
+        if(ok && fence)ok=gfx_wait_fence(fence);
+        if(ok)ok=gfx_copy_rect(64,64,68,68,80,48) && gfx_flush();
+        if(handle && !gfx_surface_destroy(handle))ok=false;
+        kfree(pixels);
+        kprintf("[GFXDIAG] surface + overlap submit/wait %s; inspect checkerboard at 64,64\n",
+                ok?"PASS":"FAIL/unavailable");
+        return ok?0:1;
+    }
+    if(argc>1 && bk_runtime_strcmp(argv[1],"info")!=0) {
+        kprintf("Uso: gfxdiag [info|test|surface|reset|bench]\n");return 1;
+    }
+    const gfx_info_t *info=gfx_get_info();
+    uint32_t caps=gfx_driver_capabilities();
+    kprintf("[GFXDIAG] driver=%s caps=%x fill-hw=%u copy-hw=%u surface-hw=%u CPU-upload=%u VRAM-present=%u\n",
+            gfx_driver_name(),caps,!!(caps&GFX_CAP_FILL_HW),!!(caps&GFX_CAP_BITBLT_COPY_HW),
+            !!(caps&GFX_CAP_SURFACE_BLIT_HW),!!(caps&GFX_CAP_PRESENT_CPU_COPY),
+            !!(caps&GFX_CAP_PRESENT_VRAM_BLIT));
+    kprintf("[GFXDIAG] hardware-cursor=%u (optional Intel build; physical validation required)\n",
+            !!(caps&GFX_CAP_HW_CURSOR));
+    if(info)kprintf("[GFXDIAG] %ux%ux%u pitch=%u framebuffer=%x\n",
+                    info->width,info->height,info->bpp,info->pitch,info->framebuffer);
+    gfx3d_info_t three={0};
+    if(gfx3d_get_info(&three))
+        kprintf("[GFXDIAG] 3D=%s transport=%s caps=%x textures=%u depth=%u alpha-test=%u\n",
+                three.driver_name,three.transport_name,three.capabilities,
+                !!(three.capabilities&GFX3D_CAP_TEXTURES),
+                !!(three.capabilities&GFX3D_CAP_DEPTH_BUFFER),
+                !!(three.capabilities&GFX3D_CAP_ALPHA_TEST));
+    else kprintf("[GFXDIAG] 3D unavailable; software fallback\n");
+    return 0;
+}
+
 static const shell_cmd_t builtins[] = {
     {"help", "Builtin recovery help", cmd_recovery_help},
     {"bootlog", "Read COM1 log directly from memory", cmd_recovery_bootlog},
     {"mem", "RAM and heap usage", cmd_recovery_mem},
+    {"meminfo", "Memoria global, por PID, subsistema o cache", cmd_recovery_mem},
     {"pci", "Detected PCI devices", cmd_recovery_pci},
     {"disks", "Registered block devices", cmd_recovery_disks},
     {"usbdiag", "Read USB HC and physical port status (no disk needed)", cmd_recovery_usbdiag},
+    {"gfxdiag", "Graphics capabilities and hardware admission tests", cmd_gfxdiag},
     {"root", "Mounted root and required system files", cmd_recovery_root},
     {"cd", "@H8EBC4DC7", cmd_cd},
     {"pwd", "@H4294EF07", cmd_pwd},
@@ -820,6 +1026,7 @@ static const shell_cmd_t builtins[] = {
     {"echo", "@H4F69F172", cmd_echo},
     {"ver", "@HB5268117", cmd_ver},
     {"savecom1", "Guarda el log de arranque/COM1 en un archivo TXT", cmd_savecom1},
+    {"winelog", "Captura y exporta diagnosticos recientes en RAM", cmd_winelog},
     {"perfmon", "Controla el perfilador de rendimiento por COM1", cmd_perfmon},
     {"benchmark", "Prueba CPU, RAM, video, disco y scheduler", cmd_benchmark},
     {"bench", "Alias de benchmark", cmd_benchmark},

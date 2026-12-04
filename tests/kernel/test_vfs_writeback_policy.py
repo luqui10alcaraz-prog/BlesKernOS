@@ -4,7 +4,9 @@ from pathlib import Path
 import subprocess,tempfile
 root=Path(__file__).resolve().parents[2]
 s=(root/'kernel/drivers/core/vfs.c').read_text()
-part=s[s.index('static bool vfs_stream_file(const vfs_file_t *file, uint32_t size) {'):s.index('\nint vfs_write(int fd,')]
+stream_guard=s.index('static bool vfs_can_stream(')
+part=s[stream_guard:s.index('\n}',stream_guard)+2]+'\n'
+part+=s[s.index('static bool vfs_stream_file(const vfs_file_t *file, uint32_t size) {'):s.index('\nint vfs_write(int fd,')]
 code=r'''
 #include <stdint.h>
 #include <stdbool.h>
@@ -23,7 +25,7 @@ code=r'''
 #define kmemcpy memcpy
 typedef struct {unsigned type;} fat_fs_t;
 typedef struct {
- bool used,unlinked,cache_loaded,cache_dirty,cache_append_only;
+ bool used,unlinked,cache_loaded,cache_dirty,cache_append_only,cache_bypassed;
  unsigned source,flags,offset,cache_size,cache_capacity,cache_persisted_size;
  unsigned char *cache;char path[32];
  struct {struct {fat_fs_t fs;struct {unsigned size;} entry;} fat;} entry;
@@ -31,8 +33,10 @@ typedef struct {
 typedef struct {uintptr_t backing;unsigned length,size;bool writable;} vfs_shared_mapping_t;
 static vfs_file_t g_files[2];static unsigned g_vfs_dirty_files,ram=512U*1024U*1024U;
 static unsigned char disk[9U*1024U*1024U];static unsigned disk_size,stream_calls,flush_calls;
+static size_t heap_size=96U*1024U*1024U;
 static bool fail_load,fail_reserve,fail_sync,fail_io;
 static unsigned mm_total_bytes(void){return ram;}
+static size_t mm_heap_size(void){return heap_size;}
 static bool vfs_flags_writable(unsigned f){return f==2;}
 static vfs_shared_mapping_t *vfs_shared_for_file(vfs_file_t *f){(void)f;return NULL;}
 static bool vfs_mapping_attach(vfs_shared_mapping_t *m,int fd,bool w){(void)m;(void)fd;(void)w;return false;}
@@ -75,8 +79,17 @@ int main(void){
  assert(!g_files[0].cache_loaded && !g_vfs_dirty_files);
  reset();disk_size=g_files[0].entry.fat.entry.size=2U*1024U*1024U;fail_load=true;
  assert(vfs_write_internal(0,data,4096)==4096 && stream_calls==1);
+ fail_load=false;
+ assert(vfs_write_internal(0,data,4096)==4096 && stream_calls==2 && !g_files[0].cache_loaded);
+ g_files[0].unlinked=true;fail_load=true;
+ assert(vfs_write_internal(0,data,4096)==-1 && stream_calls==2);
  reset();ram=64U*1024U*1024U;g_files[0].offset=1024U*1024U;
  assert(vfs_write_internal(0,data,4096)==4096 && stream_calls==1);
+ reset();ram=192U*1024U*1024U;heap_size=48U*1024U*1024U;
+ disk_size=g_files[0].entry.fat.entry.size=2U*1024U*1024U;g_files[0].offset=disk_size;
+ assert(vfs_stream_file(&g_files[0],disk_size));
+ assert(vfs_write_internal(0,data,4096)==4096 && stream_calls==1 && !g_files[0].cache_loaded);
+ heap_size=96U*1024U*1024U;
  reset();ram=512U*1024U*1024U;g_files[0].offset=8U*1024U*1024U;
  assert(vfs_write_internal(0,data,4096)==4096 && stream_calls==1);
  reset();fail_sync=true;assert(vfs_write_internal(0,data,4096)==-1 && !g_files[0].offset && !stream_calls);

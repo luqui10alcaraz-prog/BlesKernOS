@@ -1182,7 +1182,7 @@ static bool installer_copy_tree(const char *source_path,
     return true;
 }
 
-static bool installer_verify(const installer_target_t *target) {
+static bool installer_verify(const installer_target_t *target, bool cd_packages) {
     uint8_t sector[BLOCK_SECTOR_SIZE];
     char path[VFS_MAX_PATH];
     vfs_dir_entry_t entry;
@@ -1201,15 +1201,25 @@ static bool installer_verify(const installer_target_t *target) {
     snprintf(path, sizeof(path), "/%s/SYSTEM/USER/START.INI", target->name);
     if (!vfs_stat(path, &entry) || entry.type != VFS_NODE_FILE || !entry.size)
         return false;
-    snprintf(path, sizeof(path), "/%s/SYSTEM/SETUP/CORE.BKL", target->name);
+    snprintf(path, sizeof(path), "/%s/SYSTEM/SETUP/%s", target->name,
+             cd_packages ? "CDMEDIA.ID" : "CORE.BKL");
     if (!vfs_stat(path, &entry) || entry.type != VFS_NODE_FILE || !entry.size)
         return false;
+    if (cd_packages && entry.size != 64U) return false;
     snprintf(path, sizeof(path), "/%s/SYSTEM/DRIVERS/VESA.DVR",
              target->name);
     return vfs_stat(path, &entry) && entry.type == VFS_NODE_FILE && entry.size;
 }
 
-static bool installer_media_preflight(bool partition) {
+static bool installer_media_id(const char *path, uint8_t id[64]) {
+    iso9660_entry_t entry;
+    uint32_t got = 0;
+    return iso9660_resolve(path, &entry) && !entry.is_directory &&
+           entry.size == 64U && iso9660_read_at(&entry, 0, id, 64U, &got) &&
+           got == 64U;
+}
+
+static bool installer_media_preflight(bool partition, bool *cd_packages) {
     static const struct {
         const char *path;
         uint32_t max_size;
@@ -1221,6 +1231,13 @@ static bool installer_media_preflight(bool partition) {
     iso9660_entry_t entry;
     uint8_t boot[BLOCK_SECTOR_SIZE];
     uint32_t got = 0U;
+    *cd_packages = iso9660_resolve("/INSTALL/BOOTSTRAP/SYSTEM/SETUP/CDMEDIA.ID", &entry);
+    if (*cd_packages) {
+        uint8_t installed[64], cd[64];
+        if (!installer_media_id("/INSTALL/BOOTSTRAP/SYSTEM/SETUP/CDMEDIA.ID", installed) ||
+            !installer_media_id("/INSTALL/PACKAGES/CDMEDIA.ID", cd) ||
+            kmemcmp(installed, cd, sizeof(cd)) != 0) return false;
+    }
     for (uint32_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         if (!iso9660_resolve(required[i].path, &entry) || entry.is_directory ||
             !entry.size || entry.size > required[i].max_size ||
@@ -1250,8 +1267,9 @@ static bool installer_media_preflight(bool partition) {
     for (uint32_t i = 0; i < sizeof(packages)/sizeof(packages[0]); i++) {
         char path[96];
         uint8_t head[16];
-        snprintf(path, sizeof(path),
-                 "/INSTALL/BOOTSTRAP/SYSTEM/SETUP/%s.BKL", packages[i]);
+        snprintf(path, sizeof(path), "%s/%s.BKL",
+                 *cd_packages ? "/INSTALL/PACKAGES" : "/INSTALL/BOOTSTRAP/SYSTEM/SETUP",
+                 packages[i]);
         if (!iso9660_resolve(path, &entry) || entry.is_directory ||
             entry.size < sizeof(head) ||
             !iso9660_read_at(&entry, 0U, head, sizeof(head), &got) ||
@@ -1336,10 +1354,28 @@ static bool installer_space_preflight(const installer_target_t *target,
     return true;
 }
 
+/* Flush VFS data and explicitly checkpoint the selected BFS4 volume. The
+ * install target need not be the VFS current volume while booted from CD. */
+static bool installer_sync_target(const installer_target_t *target) {
+    fat_fs_t fs;
+    if (!target || !vfs_sync_all() || !fat_mount_named(&fs, target->name))
+        return false;
+    return fs.type != FAT_TYPE_BFS4 || bfs4_sync(&fs);
+}
+
+static uint32_t installer_stage_elapsed(const char *stage, uint32_t start) {
+    uint32_t now = pit_get_ticks();
+    kprintf("[SETUP:STAGE] phase=%s ticks=%u hz=%u\n", stage, now - start,
+            pit_get_frequency_hz());
+    return now;
+}
+
 static bool installer_install_target(const installer_target_t *target,
                                      installer_mode_t mode) {
     char destination_root[16];
     bool change_mbr = false;
+    bool cd_packages = false;
+    uint32_t phase_start = pit_get_ticks();
     kmemset(&g_copy, 0, sizeof(g_copy));
     g_setup_cd_ticks = g_setup_disk_ticks = 0U;
     kstrcpy(g_setup_io_phase, "Fase: preparando instalacion...");
@@ -1353,12 +1389,13 @@ static bool installer_install_target(const installer_target_t *target,
         kstrcpy(g_copy.error, "El CD no contiene el bootstrap BKL3");
         return false;
     }
-    if (!installer_media_preflight(target->partition)) {
+    if (!installer_media_preflight(target->partition, &cd_packages)) {
         kstrcpy(g_copy.error, "CD incompleto: boot, Stage2, kernel, MBR o BKL3");
         return false;
     }
 
     if (!installer_space_preflight(target, mode)) return false;
+    phase_start = installer_stage_elapsed("preflight", phase_start);
     if (target->partition && !installer_partition_boot_ok(target)) {
         if (!installer_confirm_mbr_change()) {
             kstrcpy(g_copy.error, "Cambios en MBR cancelados por el usuario");
@@ -1366,6 +1403,7 @@ static bool installer_install_target(const installer_target_t *target,
         }
         change_mbr = true;
     }
+    phase_start = pit_get_ticks(); /* Exclude time spent at the confirmation dialog. */
 
     if (mode == INSTALL_MODE_CLEAN) {
         /* Para un disco antes particionado debemos retirar el MBR viejo:
@@ -1414,6 +1452,7 @@ static bool installer_install_target(const installer_target_t *target,
         fat_forget_device(target->name);
     }
 
+    phase_start = installer_stage_elapsed("target", phase_start);
     kstrcpy(g_copy.current_path, "Instalando sector de arranque...");
     ui_progress(0, g_copy.files_total, "Instalando el arranque de disco...");
     if (!installer_patch_boot_sector(target->device) ||
@@ -1427,6 +1466,7 @@ static bool installer_install_target(const installer_target_t *target,
         return false;
     }
 
+    phase_start = installer_stage_elapsed("boot", phase_start);
     snprintf(destination_root, sizeof(destination_root), "/%s", target->name);
     kstrcpy(g_copy.current_path, "Montando el nuevo volumen...");
     ui_progress(0, g_copy.files_total, "Preparando directorios...");
@@ -1454,11 +1494,24 @@ static bool installer_install_target(const installer_target_t *target,
     ui_progress(0, g_copy.files_total, "Copiando componentes del sistema...");
     if (!installer_copy_tree("/INSTALL/BOOTSTRAP", destination_root,
                              0U, mode)) return false;
+    char receipt_path[64], receipt[80];
+    snprintf(receipt_path, sizeof(receipt_path), "%s/SYSTEM/SETUP/TARGET.TXT", destination_root);
+    int receipt_size = snprintf(receipt, sizeof(receipt), "%s (%u MiB, %s)", target->name,
+                                target->size_mb, mode == INSTALL_MODE_CLEAN ? "BFS4" : "conservar");
+    if (receipt_size <= 0 || (uint32_t)receipt_size >= sizeof(receipt) ||
+        !vfs_write_all(receipt_path, receipt, (uint32_t)receipt_size)) {
+        kstrcpy(g_copy.error, "No se pudo guardar el destino de instalacion");
+        return false;
+    }
+    phase_start = installer_stage_elapsed("bootstrap", phase_start);
+    kprintf("[SETUP:IO] bootstrap bytes=%u cd_ticks=%u disk_ticks=%u hz=%u packages=%s\n",
+            g_copy.bytes_done, (uint32_t)g_setup_cd_ticks, (uint32_t)g_setup_disk_ticks,
+            pit_get_frequency_hz(), cd_packages ? "cd" : "disk");
 
     kstrcpy(g_copy.current_path, "Comprobando archivos y arranque...");
     ui_progress(g_copy.files_total, g_copy.files_total,
                 "Verificando la instalacion...");
-    if (!installer_verify(target)) {
+    if (!installer_verify(target, cd_packages)) {
         kstrcpy(g_copy.error, "La verificacion final fallo");
         return false;
     }
@@ -1470,6 +1523,12 @@ static bool installer_install_target(const installer_target_t *target,
         kstrcpy(g_copy.error, "Arranque MBR sin verificar");
         return false;
     }
+    phase_start = installer_stage_elapsed("verify", phase_start);
+    if (!installer_sync_target(target)) {
+        kstrcpy(g_copy.error, "No se pudo sincronizar el volumen instalado");
+        return false;
+    }
+    (void)installer_stage_elapsed("checkpoint", phase_start);
     return true;
 }
 

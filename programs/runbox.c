@@ -90,7 +90,7 @@ static void runbox_make_path(const char *input, char *out, size_t out_len) {
 
     while (*input == ' ') input++;
 
-    if (*input == '/') {
+    if (*input == '/' || (input[0] && input[1] == ':')) {
         runbox_copy(out, out_len, input);
         return;
     }
@@ -191,7 +191,9 @@ static void runbox_execute(runbox_state_t *st) {
     }
 
     if (runbox_ext_is(ext, ".EXE", ".exe") ||
-        runbox_ext_is(ext, ".BAT", ".bat")) {
+        runbox_ext_is(ext, ".BAT", ".bat") ||
+        runbox_ext_is(ext, ".CMD", ".cmd") ||
+        runbox_ext_is(ext, ".LNK", ".lnk")) {
         if (bk_app_execute_path_arg(st->desktop,
                 "/SYSTEM/PROGRAMS/WINE.BEX", path))
             runbox_set_status_path(st, "Ejecutado con Wine: ", path);

@@ -15,9 +15,12 @@ typedef unsigned int       uint32_t;
 typedef unsigned long long uint64_t;
 typedef signed int         int32_t;
 typedef uint32_t           size_t;
+#ifndef __bool_true_false_are_defined
 typedef uint8_t            bool;
 #define true  1
 #define false 0
+#define __bool_true_false_are_defined 1
+#endif
 #define NULL ((void *)0)
 #endif
 
@@ -40,7 +43,7 @@ typedef void (*bk_thread_entry_t)(void *argument);
 #include "bleskernos_font.h"
 #include "bleskernos_input.h"
 
-#define BK_APPLICATION_API_VERSION 40U
+#define BK_APPLICATION_API_VERSION 41U
 #define BK_API_CAP_SYSTEM   0x00000001U
 #define BK_API_CAP_FILES    0x00000002U
 #define BK_API_CAP_GUI      0x00000004U
@@ -91,6 +94,10 @@ typedef struct {
 #define BK_FILE_READ_ONLY          0x0001U
 #define BK_FILE_WRITE_ONLY         0x0002U
 #define BK_FILE_READ_WRITE         0x0003U
+#define BK_FILE_CREATE             0x0010U
+#define BK_FILE_TRUNCATE           0x0020U
+#define BK_FILE_DIRECTORY          0x0040U
+#define BK_FILE_EXCLUSIVE          0x0080U
 
 #define BK_KEY_BACKSPACE 0x08U
 #define BK_KEY_TAB       0x09U
@@ -263,6 +270,8 @@ typedef struct {
     char gfx_driver[24];
     char disk_name[16];
 } bk_perf_benchmark_t;
+
+#include "bleskernos_benchmark.h"
 
 typedef struct {
     uint16_t base;
@@ -518,6 +527,14 @@ uint32_t bk_sys_api_version(void);
 uint32_t bk_sys_capabilities(void);
 void bk_sys_log(const char *message);
 uint32_t bk_sys_getpid(void);
+/* Query a BKFS share through the optional LAN mount provider. Returns 0 or a
+ * negative error and writes guest/write flags only on success. */
+#define BK_NETWORK_SHARE_GUEST 1U
+#define BK_NETWORK_SHARE_WRITE 2U
+int32_t bk_network_share_probe(const uint8_t ip[4],const char *share,uint32_t *flags);
+/* Mount slot 0..7 at /NET0../NET7. Returns 0 or a negative error. */
+int32_t bk_network_mount(uint32_t slot,const uint8_t ip[4],const char *share);
+int32_t bk_network_unmount(uint32_t slot);
 uint32_t bk_sys_ticks(void);
 uint32_t bk_sys_uptime_ms(void);
 void bk_sys_sleep_ms(uint32_t milliseconds);
@@ -539,6 +556,34 @@ int bk_memory_compare(const void *left, const void *right, size_t size);
 
 /* Archivos y aplicaciones. */
 int bk_file_open(const char *path, uint32_t flags);
+/* Opens beneath root after symlink resolution. The caller must independently
+ * authorize the root and requested read/write flags. Empty relative paths
+ * are allowed only for directory opens. Returns a descriptor or a negative value. */
+int bk_file_open_confined(const char *root, const char *relative, uint32_t flags);
+/* At most 256 entries; root authorization is the caller's responsibility. */
+bool bk_file_list_dir_confined(const char *root, const char *relative,
+                               bk_file_entry_t *entries, uint32_t max_entries, uint32_t *count);
+bool bk_file_list_dir_page_confined(const char *root, const char *relative, uint32_t start,
+                                    bk_file_entry_t *entries, uint32_t capacity, uint32_t *count, bool *more);
+bool bk_file_mkdir_confined(const char *root, const char *relative);
+bool bk_file_remove_confined(const char *root, const char *relative);
+/* Fails if the destination exists. */
+bool bk_file_rename_confined(const char *root, const char *old_relative, const char *new_relative);
+/* Consumes an exclusive temporary descriptor; commit never replaces a target.
+ * On invalid user pointers the descriptor is not consumed. */
+bool bk_file_finish_confined(const char *root, const char *temporary, const char *destination,
+                              int fd, bool commit);
+/* The anchor must be closed with bk_file_close. Operations fail if the
+ * anchored directory is moved, replaced or redirected. */
+int bk_file_anchor_open(const char *root);
+bool bk_file_anchor_retain(int anchor);
+int bk_file_open_anchored(int anchor, const char *relative, uint32_t flags);
+bool bk_file_list_page_anchored(int anchor, const char *relative, uint32_t start,
+                                bk_file_entry_t *entries, uint32_t capacity, uint32_t *count, bool *more);
+bool bk_file_mkdir_anchored(int anchor, const char *relative);
+bool bk_file_remove_anchored(int anchor, const char *relative);
+bool bk_file_rename_anchored(int anchor, const char *from, const char *to);
+bool bk_file_finish_anchored(int anchor, const char *temp, const char *dest, int fd, bool commit);
 int bk_file_read(int descriptor, void *buffer, uint32_t size);
 int bk_file_write(int descriptor, const void *buffer, uint32_t size);
 int32_t bk_file_seek(int descriptor, int32_t offset, uint32_t origin);
@@ -599,6 +644,9 @@ bool bk_lang_set(const char *code);
 #define BK_NET_SOCKET_TCP 1U
 #define BK_NET_SOCKET_UDP 2U
 bool bk_net_get_info(bk_net_info_t *info);
+#include "bleskernos_net_counters.h"
+bool bk_net_get_counters(bk_net_counters_t *out);
+bool bk_net_get_secondary_dns(uint8_t address[4]);
 bool bk_net_dhcp(uint32_t timeout_ms);
 bool bk_net_ping(const uint8_t address[4], uint32_t timeout_ms,
                  uint32_t *round_trip_ms);
@@ -671,10 +719,13 @@ void bk_perf_set_enabled(bool enabled);
 void bk_perf_reset(void);
 bool bk_perf_snapshot(bk_perf_snapshot_t *snapshot, bool reset_interval);
 int bk_perf_benchmark(bk_perf_benchmark_t *result);
+int bk_perf_benchmark_detailed(bk_perf_benchmark_detail_t *result, uint32_t size);
 
 void bk_proc_exit(void) NORETURN;
 void bk_proc_exit_status(int status) NORETURN;
 bool bk_time_datetime(bk_datetime_t *datetime);
+bool bk_time_can_set_datetime(void);
+bool bk_time_set_datetime(const bk_datetime_t *datetime);
 bool bk_sound_tone(uint32_t frequency_hz, uint32_t duration_ms);
 const char *bk_sound_pcm_name(void);
 bool bk_sound_pcm_available(void);
@@ -791,6 +842,8 @@ bool bk_gui_window_set_gpu_viewport(bk_gui_window_t *window,
                                     bk_gui_rect_t screen_rect);
 void bk_gui_window_clear_gpu_viewport(bk_gui_window_t *window);
 bool bk_gui_gpu_viewport_supported(void);
+bool bk_gui_window_set_video_viewport(bk_gui_window_t *window,uint32_t source,
+                                     uint16_t width,uint16_t height,bk_gui_rect_t screen_rect);
 void bk_gui_window_set_text_context(
     bk_gui_window_t *window, bk_gui_rect_t bounds, bool has_selection,
     bool editable, bk_gui_menu_callback_t callback, void *context);

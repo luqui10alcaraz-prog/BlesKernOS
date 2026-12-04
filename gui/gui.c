@@ -528,6 +528,9 @@ void bk_vision_frame_end(void) {
     task_block_user_upcalls(false);g_vision_frame_tid=0;
     gui_desktop_paint_unlock();kernel_domains_exit(VISION_FRAME_DOMAINS);
 }
+uint32_t bk_vision_paint_generation(void) {
+    return g_vision_frame_tid==task_current_pid()?g_paint_generation:0U;
+}
 void bk_vision_note_input(void) {
     if(g_vision_frame_tid==task_current_pid())g_last_input_tick=pit_get_ticks();
 }

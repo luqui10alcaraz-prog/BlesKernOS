@@ -90,7 +90,9 @@ const char *kernel_domain_name(uint32_t index) {
 
 uint32_t kernel_domain_mask_for_api(const char *name) {
     if (!name || !name[0]) return KDOMAIN_LEGACY;
-    if(text_starts(name,"bk_vision_ipc_") || text_starts(name,"bk_vision_worker_") || text_starts(name,"bk_vision_file_dialog_"))return 0U;
+    if(text_equals(name,"bk_network_mount") || text_equals(name,"bk_network_unmount"))return KDOMAIN_VFS;
+    if(text_equals(name,"bk_network_share_probe"))return 0U;
+    if(text_starts(name,"bk_vision_ipc_") || text_starts(name,"bk_vision_worker_") || text_starts(name,"bk_vision_file_dialog_") || text_starts(name,"bk_vfs_provider_"))return 0U;
     /* Driver callbacks can return through the Wine/upcall gate. Quarantining
      * their whole call under LEGACY reverses that gate's GUI/WINE order.
      * Vision's frame domains and the driver keep their own synchronization. */
@@ -115,7 +117,32 @@ uint32_t kernel_domain_mask_for_api(const char *name) {
         text_equals(name,"gui_scrollbar_handle_event_vertical") ||
         text_equals(name,"bk_gui_scrollbar_handle_event_vertical")) return 0U;
     if (text_equals(name,"bk_gui_scrollbar_paint_vertical") ||
-        text_equals(name,"gui_scrollbar_paint_vertical")) return KDOMAIN_GFX;
+        text_equals(name,"gui_scrollbar_paint_vertical"))
+        return mm_physical_top() <= 16U*1024U*1024U ? KDOMAIN_GFX : 0U;
+
+    /* Surface rasterizers write the caller's canvas, not the scanout or the
+     * driver. A content callback owns its staging canvas until publication;
+     * serializing these stores with Vision's hardware/frame domain stalls
+     * every producer behind composition of the previously completed frame.
+     * Publication, window mutation and real gfx/3D APIs keep their locks.
+     * Keep the legacy pure helpers explicit: gui_gfx_present/init/etc. really
+     * do access global buffers and must not pass through this exception. */
+    if (text_starts(name,"bk_gui_surface_") ||
+        text_equals(name,"gui_gfx_set_clip") ||
+        text_equals(name,"gui_gfx_get_clip") ||
+        text_equals(name,"gui_gfx_reset_clip") ||
+        text_equals(name,"gui_gfx_clear") ||
+        text_equals(name,"gui_gfx_fill_rect") ||
+        text_equals(name,"gui_gfx_putpixel") ||
+        text_equals(name,"gui_gfx_draw_rect") ||
+        text_equals(name,"gui_gfx_draw_line") ||
+        text_equals(name,"gui_gfx_draw_polyline") ||
+        text_equals(name,"gui_gfx_fill_gradient") ||
+        text_equals(name,"gui_gfx_fill_rounded_rect") ||
+        text_equals(name,"gui_gfx_draw_xrgb"))
+        /* Emergency legacy clients can borrow the desktop itself rather
+         * than private staging. Retain their original serialization. */
+        return mm_physical_top() <= 16U*1024U*1024U ? KDOMAIN_GFX : 0U;
 
     /* Orquestadores: estas entradas llaman a varios subsistemas y pueden
      * esperar procesos o reentrar en Ring 3 para entregar salida. Retener un

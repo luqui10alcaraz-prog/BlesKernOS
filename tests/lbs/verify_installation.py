@@ -6,21 +6,17 @@ ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/'tools'))
 import bfs4
 from bfs4_update import Editor
 from lbs_kernel import expected_boot
-from lbs_payload import application_payloads, documentation_payloads
+from lbs_payload import application_payloads
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--source',type=Path,default=ROOT/'build/bleskernos-ata-user.img')
 p.add_argument('--kernel-dir',type=Path,default=ROOT/'build')
 p.add_argument('--image',type=Path,default=ROOT/'build/bleskernos-lbs-user.img');a=p.parse_args()
 source,installed=Editor(a.source),Editor(a.image)
 files=application_payloads()
-files.update(documentation_payloads())
-files['/SYSTEM/SERVICES/VISION.BEX']=ROOT/'build/system/services/vision.o'
-files['/SYSTEM/DRIVERS/TLS.DVR']=ROOT/'build/system/drivers/TLS.DVR'
 for lib in (ROOT/'build/system/libs/native').glob('*.LBS'):files['/SYSTEM/'+lib.name]=lib
-for guest,host in [('LIBLBS.A','libblesk_lbs.a'),('LIBPOSIX.A','libblesk_posix.a'),('LIBBLESK.A','libblesk.a'),('LBSHOST.O','lbs_host.o'),('LIBLBSPX.A','libblesk_lbs_posix.a'),('LIBLBSNT.A','libblesk_lbs_native.a')]:files['/SYSTEM/SDK/LIB/'+guest]=ROOT/'build/sdk'/host
-for guest,host in [('LBSTRI.BEX','build/tests/userland/LBSTRI.BEX'),('NETWORK_STATUS.BEX','build/lbs/apps/programs/network_status.o')]:files['/SYSTEM/PROGRAMS/'+guest]=ROOT/host
+for guest,host in [('LIBLBS.A','libblesk_lbs.a'),('LIBPOSIX.A','libblesk_posix.a'),('LIBBLESK.A','libblesk.a'),('LBSHOST.O','lbs_host.o')]:files['/SYSTEM/SDK/LIB/'+guest]=ROOT/'build/sdk'/host
+for guest,host in [('LBSTRI.BEX','build/tests/userland/LBSTRI.BEX'),('NETWORK_STATUS.BEX','build/programs/network_status.o')]:files['/SYSTEM/PROGRAMS/'+guest]=ROOT/host
 for guest,host in [('LBS.TXT','LBS.md'),('LBSREPORT.TXT','LBS-REPORT.md'),('LBSMIG.TXT','LBS-MIGRATION.md'),('LBSSHARE.TXT','LBS-SHARING.md'),('LBSEXPORT.TXT','LBS-EXPORTS.md')]:files['/SYSTEM/DOCS/'+guest]=ROOT/'docs/native'/host
-for header in (ROOT/'sdk/include').glob('*.h'):files['/SYSTEM/SDK/INCLUDE/'+header.name.upper()]=header
 preserved=[];hashes={}
 try:
  for guest,host in files.items():

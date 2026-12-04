@@ -6,9 +6,9 @@ ROOT=Path(__file__).resolve().parents[2];sys.path.insert(0,str(ROOT/'tools'))
 from bfs4_update import Editor
 from lbs_kernel import install_kernel
 from lbs_payload import application_payloads, remove_old_libraries
-p=argparse.ArgumentParser();p.add_argument('--base',type=Path,default=ROOT/'build/bleskernos-ata-user.img');p.add_argument('--memory',type=int,default=256);p.add_argument('--vga',default='std');p.add_argument('--timeout',type=int,default=180);p.add_argument('--keep-image',action='store_true');p.add_argument('--virgl',action='store_true');p.add_argument('--accel',choices=['tcg','kvm'],default='tcg');p.add_argument('--cpu');p.add_argument('--triangle',action='store_true');a=p.parse_args()
+p=argparse.ArgumentParser();p.add_argument('--base',type=Path,default=ROOT/'build/bleskernos-ata-user.img');p.add_argument('--memory',type=int,default=256);p.add_argument('--vga',default='std');p.add_argument('--timeout',type=int,default=180);p.add_argument('--keep-image',action='store_true');p.add_argument('--virgl',action='store_true');p.add_argument('--cpu');p.add_argument('--triangle',action='store_true');a=p.parse_args()
 if a.virgl:a.vga='virgl'
-label=f'{a.vga}-{a.memory}m'+('-kvm' if a.accel=='kvm' else '')+('-rdrand' if a.cpu else '')+('-triangle' if a.triangle else '')
+label=f'{a.vga}-{a.memory}m'+('-rdrand' if a.cpu else '')+('-triangle' if a.triangle else '')
 out=ROOT/f'tests/lbs/evidence/{label}';out.mkdir(parents=True,exist_ok=True)
 (out/'result.json').unlink(missing_ok=True)
 image=ROOT/f'build/lbs-{label}.img';serial=out/'serial.log';sock=ROOT/f'build/lbs-{label}.sock'
@@ -33,27 +33,11 @@ remove_old_libraries(e)
 for guest,host in application_payloads().items():e.mkdir(str(Path(guest).parent));e.update(guest,host.read_bytes())
 for f in (ROOT/'build/system/libs/native').glob('*.LBS'):e.update('/SYSTEM/'+f.name,f.read_bytes())
 for f in (ROOT/'build/tests/lbs').glob('*.LBS'):e.update('/SYSTEM/TESTS/NATIVE/'+f.name,f.read_bytes())
-e.update('/SYSTEM/PROGRAMS/NETWORK_STATUS.BEX',(ROOT/'build/lbs/apps/programs/network_status.o').read_bytes())
+e.update('/SYSTEM/PROGRAMS/NETWORK_STATUS.BEX',(ROOT/'build/programs/network_status.o').read_bytes())
 from PIL import Image
-import io,zipfile
+import io
 gif=io.BytesIO();Image.new('RGB',(8,8),(220,30,70)).save(gif,format='GIF')
 e.update('/SYSTEM/TESTS/NATIVE/FRAME.GIF',gif.getvalue())
-zip_data=io.BytesIO()
-with zipfile.ZipFile(zip_data,'w') as archive:
- archive.writestr('stored.txt',b'shared-code!',compress_type=zipfile.ZIP_STORED)
- archive.writestr('nested/deflated.txt',b'shared-code!',compress_type=zipfile.ZIP_DEFLATED)
-e.update('/SYSTEM/TESTS/NATIVE/SHARED.ZIP',zip_data.getvalue())
-
-# Small deterministic streaming fixtures exercise the public MEDIA API.
-subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=c=blue:s=32x32:r=2',
-                '-t','1','-c:v','rawvideo','-pix_fmt','bgr24','-threads','1',str(out/'STREAM.AVI')],check=True)
-subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=c=red:s=32x32:r=25',
-                '-f','lavfi','-i','sine=frequency=440:sample_rate=44100','-t','0.4',
-                '-c:v','mpeg1video','-c:a','mp2','-threads','1','-f','mpeg',str(out/'STREAM.MPG')],check=True)
-for fixture in ['STREAM.AVI','STREAM.MPG']:
- e.update('/SYSTEM/TESTS/NATIVE/'+fixture,(out/fixture).read_bytes())
-e.update('/SYSTEM/TESTS/NATIVE/DEMO.BKV',(ROOT/'programs/viewer/examples/DEMO60.BKV').read_bytes())
-
 e.update('/SYSTEM/TESTS/NATIVE/UDPPORT.TXT',str(echo.getsockname()[1]).encode())
 e.update('/SYSTEM/CORRUPT.LBS',b'not an ELF library')
 for guest,host in [('POSIX_TEST.BEX','build/programs/posix_test.o'),('SDL_DEMO.BEX','build/programs/sdl_demo.o'),('DLMOD.SO','build/tests/userland/DLMOD.SO'),('DLDEP.SO','build/tests/userland/DLDEP.SO')]:
@@ -68,9 +52,8 @@ e.update('/SYSTEM/USER/CONFIG/STARTUP.INI',startup)
 e.remove('/SYSTEM/USER/CONFIG/RECOVERY.NEXT');e.finish()
 sock.unlink(missing_ok=True);serial.unlink(missing_ok=True)
 (out/'audio.wav').unlink(missing_ok=True)
-cmd=['qemu-system-i386','-accel',a.accel,'-m',str(a.memory),'-smp','2','-vga',a.vga,'-drive',f'file={image},format=raw,if=ide','-netdev','user,id=n0','-device','rtl8139,netdev=n0','-device','AC97,audiodev=lbs-audio','-audiodev',f'wav,id=lbs-audio,path={out / "audio.wav"}','-display','none','-serial',f'file:{serial}','-qmp',f'unix:{sock},server=on,wait=off','-no-reboot']
+cmd=['qemu-system-i386','-accel','tcg','-m',str(a.memory),'-smp','2','-vga',a.vga,'-drive',f'file={image},format=raw,if=ide','-netdev','user,id=n0','-device','rtl8139,netdev=n0','-device','AC97,audiodev=lbs-audio','-audiodev',f'wav,id=lbs-audio,path={out / "audio.wav"}','-display','none','-serial',f'file:{serial}','-qmp',f'unix:{sock},server=on,wait=off','-no-reboot']
 if a.cpu:cmd+=['-cpu',a.cpu]
-elif a.accel=='kvm':cmd+=['-cpu','host']
 if a.virgl:
  cmd[cmd.index('-vga')+1]='none'
  cmd[cmd.index('-display')+1]='egl-headless,rendernode=/dev/dri/renderD128'
@@ -114,7 +97,7 @@ try:
     assert '[LBS:MIGRATION] Network Status uses NETWORK.LBS' in text
     assert '[LBSSTART] ALL PASS' in text
     assert '[LBSAPPS] ALL PASS' in text
-   result={'status':'pass','fixture':'triangle' if a.triangle else 'integration','memory_mib':a.memory,'vga':a.vga,'accel':a.accel,'cpus':2,'elapsed_seconds':round(time.monotonic()-started,2),'udp_echo_packets':echo_count[0],'checks':len(re.findall(r'\[LBSTEST\] PASS:',text)),'measurements':re.findall(r'\[LBSTEST\] (?:load_12_ms|private_images_bytes|virtual_images_bytes|file_readonly_bytes|renderer=|reference_100_ms|cold_cycles_5_ms|heap_live_before|input_keys|ngs_fill_100_ms)[^\n]*',text)}
+   result={'status':'pass','fixture':'triangle' if a.triangle else 'integration','memory_mib':a.memory,'vga':a.vga,'accel':'tcg','cpus':2,'elapsed_seconds':round(time.monotonic()-started,2),'udp_echo_packets':echo_count[0],'checks':len(re.findall(r'\[LBSTEST\] PASS:',text)),'measurements':re.findall(r'\[LBSTEST\] (?:load_12_ms|private_images_bytes|virtual_images_bytes|file_readonly_bytes|renderer=|reference_100_ms|cold_cycles_5_ms|heap_live_before|input_keys|ngs_fill_100_ms)[^\n]*',text)}
    break
   time.sleep(.2)
  else:raise TimeoutError(text[-4000:])

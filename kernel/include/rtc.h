@@ -27,9 +27,13 @@ typedef struct {
 } rtc_driver_ops_t;
 
 bool rtc_register_driver(const rtc_driver_ops_t *ops);
+void rtc_register_setter(bool (*setter)(const rtc_datetime_t *datetime));
 
 bool rtc_get_time(rtc_time_t *time);
 bool rtc_get_date(rtc_date_t *date);
 bool rtc_get_datetime(rtc_datetime_t *datetime);
+bool rtc_can_set_datetime(void);
+bool rtc_set_datetime(const rtc_datetime_t *datetime);
+uint8_t rtc_cmos_read_register(uint8_t reg);
 
 #endif

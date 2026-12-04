@@ -64,6 +64,7 @@ typedef struct {
     uint8_t multiple_sectors;
     bool pio32;
     bool dma_capable;
+    bool udma2;
     bool dma;
     char name[8];
 } ata_device_t;
@@ -75,7 +76,7 @@ static uint32_t g_atapi_count = 0;
 typedef struct {
     uint16_t base;
     uint32_t allocation,buffer;
-    uint32_t prd[2];
+    uint32_t prd[2] __attribute__((aligned(16)));
 } ata_dma_channel_t;
 static ata_dma_channel_t g_ata_dma[2];
 
@@ -130,46 +131,52 @@ static void ata_delay_400ns(uint16_t ctrl) {
     (void)inb(ctrl);
 }
 
+typedef struct {
+    uint32_t start, last_tick, hz, stalled_polls;
+} ata_poll_budget_t;
+
+static ata_poll_budget_t ata_poll_start(void) {
+    uint32_t now=pit_get_ticks();
+    return (ata_poll_budget_t){now,now,pit_get_frequency_hz(),0U};
+}
+
+static bool ata_poll_continue(ata_poll_budget_t *budget) {
+    uint32_t now=pit_get_ticks();
+    if(budget->hz && now-budget->start>=5U*budget->hz)return false;
+    /* The spin cap protects early boot or a stalled PIT. A live timer
+     * gives an asynchronous command its full elapsed-time allowance. */
+    if(budget->hz && now!=budget->last_tick) {
+        budget->last_tick=now;
+        budget->stalled_polls=0;
+    }
+    if(++budget->stalled_polls>=10000000U)return false;
+    if((budget->stalled_polls&63U)==0U && smp_scheduler_started()) {
+        uint32_t flags;__asm__ volatile("pushfl; popl %0":"=r"(flags));
+        if(flags&0x200U)task_yield();
+    }
+    return true;
+}
+
 static bool ata_wait_not_busy(uint16_t io) {
-    uint32_t start=pit_get_ticks(),hz=pit_get_frequency_hz();
-    /* CACHE FLUSH can take much longer than 100000 port reads. Retain a
-     * finite early-boot fallback when timer interrupts are unavailable. */
-    for (uint32_t i = 0; i < 10000000U; i++) {
-        if(hz && pit_get_ticks()-start>=5U*hz) return false;
+    ata_poll_budget_t budget=ata_poll_start();
+    do {
         uint8_t status = inb(io + ATA_REG_STATUS);
         if (status == 0xFF) return false;
         if ((status & ATA_STATUS_BSY) == 0) return true;
-        /* Repeated port exits can starve QEMU's asynchronous completion
-         * thread. Give runnable peers time while the serialized channel
-         * stays owned. Early boot and IRQ-off callers retain bounded polling. */
-        if((i&63U)==63U && smp_scheduler_started()) {
-            uint32_t flags;__asm__ volatile("pushfl; popl %0":"=r"(flags));
-            if(flags&0x200U)task_yield();
-        }
-    }
+    } while(ata_poll_continue(&budget));
     return false;
 }
 
 static bool ata_wait_drq(uint16_t io) {
-    uint32_t start = pit_get_ticks(), hz = pit_get_frequency_hz();
-    /* A fixed short poll count can expire while QEMU's asynchronous read is
-     * still legitimately BSY, resetting the channel for a healthy request.
-     * Bound elapsed time like ata_wait_not_busy(), with an early-boot cap.
-     * ERR/DF are only meaningful once BSY has cleared. */
-    for (uint32_t i = 0; i < 10000000U; i++) {
-        if (hz && pit_get_ticks() - start >= 5U * hz) return false;
+    ata_poll_budget_t budget=ata_poll_start();
+    do {
         uint8_t status = inb(io + ATA_REG_STATUS);
         if (status == 0xFF) return false;
-        if (status & ATA_STATUS_BSY) {
-            if((i&63U)==63U && smp_scheduler_started()) {
-                uint32_t flags;__asm__ volatile("pushfl; popl %0":"=r"(flags));
-                if(flags&0x200U)task_yield();
-            }
-            continue;
+        if (!(status & ATA_STATUS_BSY)) {
+            if (status & (ATA_STATUS_ERR | ATA_STATUS_DF)) return false;
+            if (status & ATA_STATUS_DRQ) return true;
         }
-        if (status & (ATA_STATUS_ERR | ATA_STATUS_DF)) return false;
-        if (status & ATA_STATUS_DRQ) return true;
-    }
+    } while(ata_poll_continue(&budget));
     return false;
 }
 
@@ -418,7 +425,7 @@ static void ata_log_read_failure(const ata_device_t *dev, const char *stage,
 /* Execute one complete READ PIO transaction while the IDE channel mutex is
  * held.  A failed PIO read can leave unread data/DRQ state in the controller,
  * so the caller must reset the channel before retrying. */
-/* QEMU PIIX bus-master DMA uses one bounded, physically contiguous bounce
+/* Intel PIIX/ICH bus-master DMA uses one bounded, physically contiguous bounce
  * window per serialized channel. A PRD never crosses a 64 KiB boundary. */
 static bool ata_dma_transfer(ata_device_t *dev,uint32_t lba,uint32_t count,
                              void *buffer,bool writing,bool durable) {
@@ -443,23 +450,24 @@ static bool ata_dma_transfer(ata_device_t *dev,uint32_t lba,uint32_t count,
         outb(dev->io+ATA_REG_LBA2,(uint8_t)(lba>>16));
         outb(dev->io+ATA_REG_COMMAND,writing?ATA_CMD_WRITE_DMA:ATA_CMD_READ_DMA);
         outb(dma->base,writing?1U:9U);
-        uint32_t start=pit_get_ticks(),hz=pit_get_frequency_hz();
+        ata_poll_budget_t budget=ata_poll_start();
         bool complete=false;
-        for(uint32_t spin=0;spin<10000000U;spin++) {
-            uint8_t status=inb(dma->base+2U);
-            if(status&2U)break;
-            if(!(status&1U) && (status&4U)) {complete=true;break;}
-            if(hz && pit_get_ticks()-start>=5U*hz)break;
-            if((spin&63U)==63U && smp_scheduler_started()) {
-                uint32_t flags;__asm__ volatile("pushfl; popl %0":"=r"(flags));
-                if(flags&0x200U)task_yield();
-            }
-        }
+        uint8_t polled;
+        do {
+            polled=inb(dma->base+2U);
+            if(polled&2U)break;
+            if(!(polled&1U) && (polled&4U)) {complete=true;break;}
+        } while(ata_poll_continue(&budget));
         /* Stop synchronously before resetting or reusing the bounce window. */
         outb(dma->base,writing?0U:8U);
         uint8_t status=inb(dma->base+2U);
         outb(dma->base+2U,(status&0x60U)|6U);
-        if(!complete || (status&2U) || !ata_wait_command_complete(dev))return false;
+        if(!complete || (status&2U) || !ata_wait_command_complete(dev)) {
+            kprintf("[ATA:DMA] %s data dev=%s lba=%u sectors=%u bm_poll=%x bm_stop=%x ata=%x ticks=%u\n",
+                    writing?"write":"read",dev->name,lba,sectors,polled,status,
+                    inb(dev->ctrl),pit_get_ticks()-budget.start);
+            return false;
+        }
         __asm__ volatile("":::"memory");
         if(!writing)kmemcpy(data,(void *)dma->buffer,bytes);
         lba+=sectors;count-=sectors;data+=bytes;
@@ -467,10 +475,17 @@ static bool ata_dma_transfer(ata_device_t *dev,uint32_t lba,uint32_t count,
     if(writing && durable) {
         outb(dev->io+ATA_REG_COMMAND,ATA_CMD_CACHE_FLUSH);
         ata_delay_400ns(dev->ctrl);
-        if(!ata_wait_command_complete(dev))return false;
+        if(!ata_wait_command_complete(dev)) {
+            kprintf("[ATA:DMA] flush dev=%s ata=%x\n",dev->name,inb(dev->ctrl));
+            return false;
+        }
     }
     return true;
 }
+
+#ifndef BLESK_ICH4M_DMA
+#define BLESK_ICH4M_DMA 0
+#endif
 
 static void ata_try_dma(void) {
     /* Reserve only real available frames. A RAM-size threshold prevented
@@ -480,19 +495,27 @@ static void ata_try_dma(void) {
     bool eligible=false;
     for(uint32_t i=0;i<g_ata_device_count;i++)
         if(g_ata_devices[i].transport==ATA_TRANSPORT_ATA &&
-           g_ata_devices[i].pio32 && g_ata_devices[i].dma_capable)eligible=true;
+           g_ata_devices[i].dma_capable)eligible=true;
     if(!eligible)return;
     const pci_device_t *controller=NULL;
     for(uint32_t i=0;i<pci_device_count();i++) {
         const pci_device_t *p=pci_device_at(i);
-        if(p && p->vendor_id==0x8086U && (p->device_id==0x7010U || p->device_id==0x7111U) &&
+        if(p && p->vendor_id==0x8086U && (p->device_id==0x7010U || p->device_id==0x7111U ||
+            p->device_id==0x2411U || p->device_id==0x2421U ||
+            p->device_id==0x244aU || p->device_id==0x244bU ||
+            (BLESK_ICH4M_DMA && p->device_id==0x24caU && (p->prog_if&0x80U))) &&
            p->class_code==1U && p->subclass==1U && !(p->prog_if&5U) &&
            (p->bars[4]&1U) && (p->bars[4]&0xfff0U)) {controller=p;break;}
     }
     if(!controller || !pci_enable_command(controller,PCI_COMMAND_IO|PCI_COMMAND_BUSMASTER))return;
     for(uint32_t i=0;i<g_ata_device_count;i++) {
         ata_device_t *dev=&g_ata_devices[i];
-        if(dev->transport!=ATA_TRANSPORT_ATA || !dev->pio32 || !dev->dma_capable)continue;
+        if(dev->transport!=ATA_TRANSPORT_ATA || !dev->dma_capable)continue;
+        /* PIO data-port width has no bearing on bus-master DMA. Real disks
+         * use conservative UDMA2 (33 MHz, no 80-wire cable requirement).
+         * Keep the old MWDMA2 path only for the known QEMU model. */
+        bool physical = !dev->pio32;
+        if (physical && (!dev->udma2 || controller->device_id==0x7010U)) continue;
         ata_dma_channel_t *dma=&g_ata_dma[dev->io==ATA_SECONDARY_IO?1:0];
         if(!dma->buffer) {
             if(mm_vm_frame_free_pages()<32U+128U)continue;
@@ -501,10 +524,36 @@ static void ata_try_dma(void) {
             dma->base=(uint16_t)(controller->bars[4]&0xfff0U)+(dev->io==ATA_SECONDARY_IO?8U:0U);
         }
         if(!ata_select_lba28(dev,0U))continue;
-        outb(dev->io+ATA_REG_FEATURES,3U);outb(dev->io+ATA_REG_SECCOUNT0,0x22U);
+        uint8_t unit = (dev->io==ATA_SECONDARY_IO?2U:0U) + dev->slave;
+        uint8_t enable = 0;
+        uint16_t timing = 0, clock = 0;
+        bool ich = controller->device_id!=0x7010U && controller->device_id!=0x7111U;
+        if (physical) {
+            /* UDMA2: divider 2 at 33 MHz; preserve the other drive/channel.
+             * Register fields follow Intel IDETIM/UDMACTL/UDMATIM/IDECONFIG. */
+            enable = pci_config_read8(controller->bus,controller->slot,controller->function,0x48);
+            timing = pci_config_read16(controller->bus,controller->slot,controller->function,0x4a);
+            if (ich) {
+                clock = pci_config_read16(controller->bus,controller->slot,controller->function,0x54);
+                pci_config_write16(controller->bus,controller->slot,controller->function,0x54,
+                                   clock & ~(0x1001U << unit));
+            }
+            pci_config_write16(controller->bus,controller->slot,controller->function,0x4a,
+                (timing & ~(3U << (4U*unit))) | (2U << (4U*unit)));
+            pci_config_write8(controller->bus,controller->slot,controller->function,0x48,
+                              enable | (1U << unit));
+        }
+        outb(dev->io+ATA_REG_FEATURES,3U);
+        outb(dev->io+ATA_REG_SECCOUNT0,physical?0x42U:0x22U);
         outb(dev->io+ATA_REG_COMMAND,0xefU);ata_delay_400ns(dev->ctrl);
         dev->dma=ata_wait_command_complete(dev);
-        if(dev->dma)kprintf("  [ATA] %s: QEMU PIIX DMA read/write enabled\n",dev->name);
+        if (!dev->dma && physical) {
+            pci_config_write8(controller->bus,controller->slot,controller->function,0x48,enable);
+            pci_config_write16(controller->bus,controller->slot,controller->function,0x4a,timing);
+            if (ich) pci_config_write16(controller->bus,controller->slot,controller->function,0x54,clock);
+        }
+        if(dev->dma)kprintf("  [ATA] %s: Intel %x DMA read/write enabled (%s)\n",
+            dev->name,controller->device_id,physical?"UDMA2":"QEMU MWDMA2");
     }
 }
 
@@ -832,7 +881,8 @@ static void ata_register_ata(uint16_t io, uint16_t ctrl, uint8_t slave, const ui
     dev->transport = ATA_TRANSPORT_ATA;
     dev->sectors = (uint32_t)identify[60] | ((uint32_t)identify[61] << 16);
     dev->block_size = BLOCK_SECTOR_SIZE;
-    dev->dma_capable=(identify[49]&0x100U) && (identify[63]&4U);
+    dev->udma2 = (identify[53]&4U) && (identify[88]&4U);
+    dev->dma_capable=(identify[49]&0x100U) && ((identify[63]&4U) || dev->udma2);
     /* QEMU explicitly implements DWORD data-port reads and advertises them
      * in IDENTIFY word 48. Restrict this acceleration to its disk model;
      * word 48 alone is obsolete on modern physical ATA drives. IDENTIFY,

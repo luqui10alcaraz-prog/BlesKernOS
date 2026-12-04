@@ -1,2 +1,0 @@
-* CPU #0: thread_id=121083
-  CPU #1: thread_id=121084

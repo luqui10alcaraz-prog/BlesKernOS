@@ -1,0 +1,136 @@
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -38,6 +38,7 @@
+ #define MAX_SERVICE_NAME 260
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(service);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ 
+ struct scmdatabase *active_database;
+ 
+@@ -444,6 +445,7 @@
+         }
+     }
+     size = i;
++    TRACE_(wine_startup)("SCM autostart selected %u entries\n", size);
+ 
+     scmdatabase_unlock(db);
+     qsort(services_list, size, sizeof(services_list[0]), compare_service);
+@@ -459,7 +461,9 @@
+             services_list[delayed_cnt++] = service;
+             continue;
+         }
++        TRACE_(wine_startup)("SCM autostart begin %s\n", wine_dbgstr_w(service->name));
+         err = service_start(service, 0, NULL);
++        TRACE_(wine_startup)("SCM autostart end %s result %lu\n", wine_dbgstr_w(service->name), err);
+         if (err != ERROR_SUCCESS)
+             WINE_FIXME("Auto-start service %s failed to start: %ld\n",
+                        wine_dbgstr_w(service->name), err);
+@@ -1281,6 +1285,7 @@
+     HANDLE started_event, process_monitor_thread;
+     DWORD err;
+ 
++    TRACE_(wine_startup)("SCM entry\n");
+     job_object = CreateJobObjectW(NULL, NULL);
+     job_limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+     if (!SetInformationJobObject(job_object, JobObjectExtendedLimitInformation, &job_limit, sizeof(job_limit)))
+@@ -1312,10 +1317,13 @@
+         return err;
+     if ((err = scmdatabase_load_services(active_database)) != ERROR_SUCCESS)
+         return err;
++    TRACE_(wine_startup)("SCM registry loaded\n");
+     if ((err = RPC_Init()) == ERROR_SUCCESS)
+     {
++        TRACE_(wine_startup)("SCM RPC listening\n");
+         scmdatabase_autostart_services(active_database);
+         process_monitor_thread = CreateThread(NULL, 0, process_monitor_thread_proc, NULL, 0, NULL);
++        TRACE_(wine_startup)("SCM ready\n");
+         SetEvent(started_event);
+         WaitForSingleObject(exit_event, INFINITE);
+         PostQueuedCompletionStatus(job_completion_port, 0, 0, NULL);
+--- a/programs/services/rpc.c
++++ b/programs/services/rpc.c
+@@ -37,6 +37,7 @@
+ #include "svcctl.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(service);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ 
+ static const GENERIC_MAPPING g_scm_generic =
+ {
+@@ -1265,12 +1266,17 @@
+     if (service->service_entry->config.dwStartType == SERVICE_DISABLED)
+         return ERROR_SERVICE_DISABLED;
+ 
++    TRACE_(wine_startup)("SCM request begin %s\n", wine_dbgstr_w(service->service_entry->name));
+     if (!scmdatabase_lock_startup(service->service_entry->db, 3000))
++    {
++        TRACE_(wine_startup)("SCM request blocked %s\n", wine_dbgstr_w(service->service_entry->name));
+         return ERROR_SERVICE_DATABASE_LOCKED;
++    }
+ 
+     err = service_start(service->service_entry, dwNumServiceArgs, lpServiceArgVectors);
+ 
+     scmdatabase_unlock_startup(service->service_entry->db);
++    TRACE_(wine_startup)("SCM request end %s result %lu\n", wine_dbgstr_w(service->service_entry->name), err);
+     return err;
+ }
+ 
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -83,6 +83,7 @@
+ #include "resource.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wineboot);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ 
+ extern BOOL shutdown_close_windows( BOOL force );
+ extern BOOL shutdown_all_desktops( BOOL force );
+@@ -1661,6 +1662,8 @@
+         HANDLE process;
+         DWORD count = 0;
+ 
++        TRACE_(wine_startup)("wineboot INF installation\n");
++
+         if ((process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST )))
+         {
+             HWND hwnd = show_wait_window();
+@@ -1885,6 +1888,7 @@
+ 
+     ResetEvent( event );  /* in case this is a restart */
+ 
++    TRACE_(wine_startup)("wineboot environment begin\n");
+     create_user_shared_data();
+     create_hardware_registry_keys();
+     create_dynamic_registry_keys();
+@@ -1897,14 +1901,22 @@
+ 
+     if (init || (kill && !restart))
+     {
++        TRACE_(wine_startup)("wineboot RunServices begin\n");
+         ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunServices", FALSE, FALSE );
++        TRACE_(wine_startup)("wineboot SCM begin\n");
+         start_services_process();
+     }
++    TRACE_(wine_startup)("wineboot prefix check\n");
+     if (init || update) update_wineprefix( update );
++    TRACE_(wine_startup)("wineboot prefix check done\n");
+ 
++    TRACE_(wine_startup)("wineboot volatile environment begin\n");
+     create_volatile_environment_registry_key();
++    TRACE_(wine_startup)("wineboot KnownDLLs begin\n");
+     create_known_dlls();
++    TRACE_(wine_startup)("wineboot WinINet begin\n");
+     initialize_internet();
++    TRACE_(wine_startup)("wineboot RunOnce begin\n");
+ 
+     ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunOnce", TRUE, TRUE );
+ 
+@@ -1915,6 +1927,7 @@
+         ProcessStartupItems();
+     }
+ 
++    TRACE_(wine_startup)("wineboot ready\n");
+     WINE_TRACE("Operation done\n");
+ 
+     SetEvent( event );

@@ -57,6 +57,8 @@ typedef uint32_t gfx_surface_handle_t;
 typedef enum {
     GFX_OVERLAY_YUY2 = 0,
     GFX_OVERLAY_UYVY = 1,
+    /* Packed little-endian pixels 0x00RRGGBB (B, G, R, unused bytes). */
+    GFX_OVERLAY_XRGB8888 = 2,
 } gfx_overlay_format_t;
 
 /* Capacidades publicadas por el backend gráfico activo. */
@@ -85,6 +87,11 @@ typedef enum {
  * anunciar también PRESENT_CPU_COPY cuando antes debe subir dirty rects desde
  * un backbuffer normal en RAM hacia una superficie staging en VRAM. */
 #define GFX_CAP_PRESENT_VRAM_BLIT    (1U << 15)
+/* Video overlay accepts XRGB8888 without software color conversion. */
+#define GFX_CAP_OVERLAY_RGB32         (1U << 16)
+/* Ordinary opaque windows should use dirty 2D presentation on this adapter.
+ * Explicit application GPU viewports remain available. */
+#define GFX_CAP_PREFER_2D_DESKTOP     (1U << 17)
 
 void gfx_init(void);
 video_type_t gfx_detect_video_type(void);
@@ -152,13 +159,16 @@ bool gfx_surface_blit(gfx_surface_handle_t handle, int src_x, int src_y,
                       uint32_t *fence_out);
 
 /* Overlay de video por hardware. El buffer fuente usa YUY2 o UYVY empaquetado
- * (dos bytes por píxel) y puede escalarse al rectángulo de destino. */
+ * (dos bytes por píxel), o XRGB8888 si el backend anuncia OVERLAY_RGB32,
+ * y puede escalarse al rectángulo de destino. source_pitch usa bytes. */
 bool gfx_overlay_supported(void);
 bool gfx_overlay_put(const void *pixels, uint32_t source_pitch,
                      uint16_t source_width, uint16_t source_height,
                      gfx_overlay_format_t format,
                      int dst_x, int dst_y, int dst_w, int dst_h);
 bool gfx_overlay_stop(void);
+/* Kernel reaper hook; stops only the overlay owned by this process. */
+void gfx_overlay_process_cleanup(uint32_t pid);
 
 void gfx_set_palette_color(uint8_t index, uint8_t r, uint8_t g, uint8_t b);
 void gfx_set_default_palette(void);

@@ -5,6 +5,7 @@
 #include "../include/task.h"
 #include "../include/vfs.h"
 #include "../include/kernel_domains.h"
+#include "../include/vga.h"
 
 /* Sparse inode cache: only touched file pages get frames or chunk metadata.
  * A promoted MAP_SHARED object owns its backing; it is never reclaimed here. */
@@ -18,19 +19,37 @@ typedef struct file_source {
     vfs_shared_mapping_t *shared;
     file_chunk_t *chunks;
     uint32_t references;
+    uint32_t clean_loads,clean_evictions;
 } file_source_t;
 static file_source_t *file_sources;
 static uint32_t file_cache_released;
+#if BLESK_WINE_MEMORY_AUDIT
+/* Event counters under the pager lock. Count installed pages, even if a
+ * later page fails and the operation rolls back as a whole. */
+static volatile uint32_t g_mem_audit_cow_copies;
+static volatile uint32_t g_mem_audit_file_first_write;
+static volatile uint32_t g_mem_audit_clean_file_loads;
+static volatile uint32_t g_mem_audit_clean_file_evictions;
+static volatile uint32_t g_mem_audit_swap_ins;
+static volatile uint32_t g_mem_audit_fork_private_copies;
+static volatile uint32_t g_mem_audit_fork_swap_ins;
+static volatile uint32_t g_mem_audit_fork_borrowed;
+#endif
 
 typedef struct {uint32_t frame,slot,pins,source_frame;bool alive;} pager_page_t;
 typedef struct pager_region {
-    struct pager_region *next;
+    struct pager_region *next, *lookup_next;
     uint32_t pid,address,count,hand,metadata_pages;
     file_source_t *file;
     uint32_t file_offset;
     pager_page_t pages[];
 } pager_region_t;
 static pager_region_t *regions;
+/* The global list is still authoritative for reclaim and ownership scans.
+ * Lookup buckets retain its newest-first order under the same pager mutex. */
+#define REGION_LOOKUP_BUCKETS 64U
+static pager_region_t *region_lookup[REGION_LOOKUP_BUCKETS];
+static uint32_t region_bucket(uint32_t pid) {return pid&(REGION_LOOKUP_BUCKETS-1U);}
 /* Hot syscall buffers repeatedly touch the same mappings. All cache access
  * uses the pager lock; unlinking a region invalidates its borrowed pointers. */
 static pager_region_t *region_cache[64];
@@ -39,9 +58,19 @@ static pager_miss_t region_misses[64];
 static void region_publish(pager_region_t *r) {
     region_misses[r->pid&63U].valid=false;
     r->next=regions;regions=r;
+    uint32_t bucket=region_bucket(r->pid);
+    r->lookup_next=region_lookup[bucket];region_lookup[bucket]=r;
 }
 static kmutex_t lock=KMUTEX_INITIALIZER;
 static uint32_t fault_count,evictions,failures;
+static uint32_t file_hits, file_misses;
+
+bool pager_diag_try_snapshot(pager_diag_t *out) {
+    if(!out || !kmutex_try_lock(&lock))return false;
+    *out=(pager_diag_t){fault_count,evictions,failures,file_hits,file_misses,file_cache_released};
+    kmutex_unlock(&lock);
+    return true;
+}
 static bool draining;
 typedef struct {uint32_t pid,faults,evictions,failures;} process_stats_t;
 static process_stats_t process_counters[TASK_MAX];
@@ -67,7 +96,7 @@ static pager_region_t *find_region(uint32_t pid,uint32_t address) {
     if(miss->valid && miss->pid==pid && address>=miss->first && address<=miss->last)
         return NULL;
     uint32_t first=0U,last=0xffffffffU;
-    for(pager_region_t *r=regions;r;r=r->next) {
+    for(pager_region_t *r=region_lookup[region_bucket(pid)];r;r=r->lookup_next) {
         if(region_contains(r,pid,address)){region_cache[index]=r;return r;}
         if(r->pid!=pid || !r->count)continue;
         uint64_t end=(uint64_t)r->address+(uint64_t)r->count*4096U;
@@ -95,6 +124,10 @@ static pager_page_t *find(uint32_t pid,uint32_t address) {
 static void region_forget(pager_region_t *r) {
     region_misses[r->pid&63U].valid=false;
     for(uint32_t i=0;i<64U;i++)if(region_cache[i]==r)region_cache[i]=NULL;
+    pager_region_t **link=&region_lookup[region_bucket(r->pid)];
+    while(*link && *link!=r)link=&(*link)->lookup_next;
+    if(*link)*link=r->lookup_next;
+    r->lookup_next=NULL;
 }
 static bool reclaim(uint32_t *frame);
 /* Resident metadata competes with pageable data. Reclaim before consuming the
@@ -118,24 +151,55 @@ static bool pager_metadata_alloc(uint32_t pages,uint32_t *physical) {
     kmutex_unlock(&lock);return ok;
 }
 
-/* Pager metadata must never live in the legacy PAGE_USER heap. Small file
- * cache descriptors and region records use supervisor physical pages only;
- * pressure may evict user data, but cannot weaken metadata permissions. */
-static void *resident_alloc(uint32_t size) {
-    if(!size || size>0xffffffffU-4095U)return NULL;
-    uint32_t physical=0,pages=(size+4095U)/4096U;
-    if(!pager_metadata_alloc(pages,&physical))return NULL;
-    return (void *)(uintptr_t)physical;
+/* Both small objects have the same lifetime rules and are protected by the
+ * pager lock. Pack them into supervisor-only frames; release an empty frame
+ * immediately. Region descriptors continue to use contiguous frames. */
+typedef union {
+    file_source_t source;
+    file_chunk_t chunk;
+} pager_file_slot_t;
+enum { PAGER_FILE_SLOTS = 15 };
+#define PAGER_FILE_SLOTS_FULL ((1U << PAGER_FILE_SLOTS) - 1U)
+typedef struct pager_file_slab {
+    struct pager_file_slab *next;
+    uint32_t used;
+    pager_file_slot_t slots[PAGER_FILE_SLOTS];
+} pager_file_slab_t;
+_Static_assert(sizeof(pager_file_slab_t)<=4096U,"pager file slab fits one frame");
+static pager_file_slab_t *file_slabs;
+
+static void *file_metadata_alloc(void) {
+    pager_file_slab_t *slab=file_slabs;
+    while(slab && slab->used==PAGER_FILE_SLOTS_FULL)slab=slab->next;
+    if(!slab) {
+        uint32_t physical;
+        if(!pager_metadata_alloc(1U,&physical))return NULL;
+        slab=(pager_file_slab_t *)(uintptr_t)physical;
+        slab->next=file_slabs;
+        file_slabs=slab;
+    }
+    unsigned index=(unsigned)__builtin_ctz(~slab->used);
+    slab->used|=1U<<index;
+    kmemset(&slab->slots[index],0,sizeof(slab->slots[index]));
+    return &slab->slots[index];
 }
-static void resident_free(void *ptr,uint32_t size) {
-    if(ptr)mm_vm_frame_free((uint32_t)(uintptr_t)ptr,(size+4095U)/4096U);
+
+static void file_metadata_free(void *ptr) {
+    pager_file_slab_t *slab=(pager_file_slab_t *)((uintptr_t)ptr&~(uintptr_t)4095U);
+    unsigned index=((uintptr_t)ptr-(uintptr_t)&slab->slots[0])/sizeof(slab->slots[0]);
+    slab->used&=~(1U<<index);
+    if(slab->used)return;
+    pager_file_slab_t **link=&file_slabs;
+    while(*link!=slab)link=&(*link)->next;
+    *link=slab->next;
+    mm_vm_frame_free((uint32_t)(uintptr_t)slab,1U);
 }
 static uint32_t *file_frame_slot(file_source_t *s,uint32_t offset,bool create) {
     uint32_t index=offset/(64U*4096U);
     file_chunk_t *c=s->chunks;
     while(c && c->index!=index)c=c->next;
     if(!c && create) {
-        c=resident_alloc(sizeof(*c));
+        c=file_metadata_alloc();
         if(c){c->index=index;c->next=s->chunks;s->chunks=c;}
     }
     return c?&c->frames[(offset/4096U)%64U]:NULL;
@@ -148,10 +212,10 @@ static void file_drop(file_source_t *s) {
     while(s->chunks) {
         file_chunk_t *c=s->chunks;s->chunks=c->next;
         for(uint32_t i=0;i<64;i++)if(c->frames[i]){mm_vm_frame_free(c->frames[i],1);file_cache_released++;}
-        resident_free(c,sizeof(*c));
+        file_metadata_free(c);
     }
     if(s->shared)(void)vfs_shared_release(s->shared);
-    vfs_page_reference_release(s->reference);resident_free(s,sizeof(*s));
+    vfs_page_reference_release(s->reference);file_metadata_free(s);
 }
 /* Inspect under the pager lock, then acquire VFS before rechecking/loading.
  * No file reference survives this lookup without its region owning it. */
@@ -186,35 +250,57 @@ inspected:
 static void file_unguard(bool guarded) {
     if(guarded)kernel_domains_exit(KDOMAIN_VFS);
 }
+
+/* A clean cache frame belongs to one file offset. Each region can therefore
+ * alias it in at most one page, even if the region spans an entire DLL. */
+static pager_page_t *file_cached_page(pager_region_t *r,file_source_t *s,
+                                     uint32_t offset,uint32_t physical,
+                                     uint32_t *index) {
+    if(r->file!=s || offset<r->file_offset)return NULL;
+    *index=(offset-r->file_offset)/4096U;
+    if(*index>=r->count)return NULL;
+    pager_page_t *p=&r->pages[*index];
+    return p->source_frame==physical?p:NULL;
+}
+
 static bool reclaim_clean(uint32_t *frame) {
     for(file_source_t *s=file_sources;s;s=s->next) {
         if(s->shared)continue;
         for(file_chunk_t *c=s->chunks;c;c=c->next)for(uint32_t i=0;i<64;i++) {
             uint32_t physical=c->frames[i];if(!physical)continue;
-            bool pinned=false,ok=true;
-            for(pager_region_t *r=regions;r;r=r->next)if(r->file==s)
-                for(uint32_t n=0;n<r->count;n++) {
-                    pager_page_t *p=&r->pages[n];
-                    if(p->alive && p->source_frame==physical && !p->frame && !p->slot && p->pins)pinned=true;
-                }
+            uint32_t offset=(c->index*64U+i)*4096U;
+            bool pinned=false;
+            for(pager_region_t *r=regions;r && !pinned;r=r->next) {
+                uint32_t n;
+                pager_page_t *p=file_cached_page(r,s,offset,physical,&n);
+                pinned=p && p->alive && !p->frame && !p->slot && p->pins;
+            }
             if(pinned)continue;
-            for(pager_region_t *r=regions;ok && r;r=r->next)if(r->file==s)
-                for(uint32_t n=0;ok && n<r->count;n++) {
-                    pager_page_t *p=&r->pages[n];
-                    if(p->alive && p->source_frame==physical && !p->frame && !p->slot)
-                        ok=paging_pager_replace(r->pid,r->address+n*4096U,0,false);
+            pager_region_t *r=regions;
+            for(;r;r=r->next) {
+                uint32_t n;
+                pager_page_t *p=file_cached_page(r,s,offset,physical,&n);
+                if(p && p->alive && !p->frame && !p->slot &&
+                   !paging_pager_replace(r->pid,r->address+n*4096U,0,false))break;
+            }
+            if(r) {
+                for(pager_region_t *prior=regions;prior!=r;prior=prior->next) {
+                    uint32_t n;
+                    pager_page_t *p=file_cached_page(prior,s,offset,physical,&n);
+                    if(p && p->alive && !p->frame && !p->slot)
+                        (void)paging_pager_replace_cow(prior->pid,prior->address+n*4096U,physical,true,true);
                 }
-            if(!ok) {
-                for(pager_region_t *r=regions;r;r=r->next)if(r->file==s)
-                    for(uint32_t n=0;n<r->count;n++) {
-                        pager_page_t *p=&r->pages[n];
-                        if(p->alive && p->source_frame==physical && !p->frame && !p->slot)
-                            (void)paging_pager_replace_cow(r->pid,r->address+n*4096U,physical,true,true);
-                    }
                 continue;
             }
-            for(pager_region_t *r=regions;r;r=r->next)if(r->file==s)
-                for(uint32_t n=0;n<r->count;n++)if(r->pages[n].source_frame==physical)r->pages[n].source_frame=0;
+            for(r=regions;r;r=r->next) {
+                uint32_t n;
+                pager_page_t *p=file_cached_page(r,s,offset,physical,&n);
+                if(p)p->source_frame=0;
+            }
+#if BLESK_WINE_MEMORY_AUDIT
+            ++s->clean_evictions;
+            ++g_mem_audit_clean_file_evictions;
+#endif
             c->frames[i]=0;*frame=physical;file_cache_released++;evictions++;return true;
         }
     }
@@ -263,6 +349,10 @@ static bool load(uint32_t pid,uint32_t va,pager_page_t *p,bool write) {
         if(file->shared && offset>=file->shared->length)return false;
         if(file->shared)p->source_frame=file->shared->backing+offset;
         else {cache=file_frame_slot(file,offset,!write);if(cache)p->source_frame=*cache;}
+        if(!file->shared) {
+            if(p->source_frame)++file_hits;
+            else ++file_misses;
+        }
         if(!write && p->source_frame)
             return paging_pager_replace_cow(pid,va,p->source_frame,true,true);
         if(!write && !file->shared && !cache)return false;
@@ -272,16 +362,19 @@ static bool load(uint32_t pid,uint32_t va,pager_page_t *p,bool write) {
     __sync_add_and_fetch(&p->pins,1U);
     uint32_t frame=0;
     /* Leave 64 KiB available for resident page tables/controller work. */
-    bool allocated=mm_vm_frame_free_pages()>16U && mm_vm_frame_alloc(1,&frame);
-    if(!allocated && !reclaim(&frame)) {
+    bool fresh_zeroed=mm_vm_frame_free_pages()>16U && mm_vm_frame_alloc(1,&frame);
+    if(!fresh_zeroed && !reclaim(&frame)) {
         /* With swap unavailable, unused physical frames remain useful. */
         if(!mm_vm_frame_alloc(1,&frame)){__sync_sub_and_fetch(&p->pins,1U);failures++;if(c)c->failures++;return false;}
+        fresh_zeroed=true;
     }
     bool ok=p->slot?swap_page_read(p->slot,(void *)(uintptr_t)frame):true;
     if(!p->slot) {
         if(p->source_frame)kmemcpy((void *)(uintptr_t)frame,(void *)(uintptr_t)p->source_frame,4096);
         else {
-            kmemset((void *)(uintptr_t)frame,0,4096);
+            /* The allocator clears fresh frames; reclaimed frames contain
+             * old data and must still be cleared, including file tails. */
+            if(!fresh_zeroed)kmemset((void *)(uintptr_t)frame,0,4096);
             if(file) {
                 uint32_t got=0;
                 ok=vfs_page_reference_read(file->reference,offset,(void *)(uintptr_t)frame,4096,&got) && got>0;
@@ -293,15 +386,100 @@ static bool load(uint32_t pid,uint32_t va,pager_page_t *p,bool write) {
         __sync_sub_and_fetch(&p->pins,1U);
         mm_vm_frame_free(frame,1);failures++;if(c)c->failures++;return false;
     }
+#if BLESK_WINE_MEMORY_AUDIT
+    if (p->slot) ++g_mem_audit_swap_ins;
+    else if (write && p->source_frame) ++g_mem_audit_cow_copies;
+    else if (file && write) ++g_mem_audit_file_first_write;
+    else if (clean) {
+        ++file->clean_loads;
+        ++g_mem_audit_clean_file_loads;
+    }
+#endif
     if(p->slot)swap_slot_free(p->slot);
     p->slot=0;
     if(clean){*cache=frame;p->source_frame=frame;}else p->frame=frame;
     __sync_sub_and_fetch(&p->pins,1U);
     fault_count++;if(c)c->faults++;return true;
 }
+#if BLESK_WINE_PAGER_COMPACT
+/* All frames come from the supervisor-only pool. Keep partially full frames
+ * on per-size lists so an allocation does not scan full frames. */
+typedef struct pager_region_slab {
+    struct pager_region_slab *previous, *next;
+    uint32_t used, size_class;
+} pager_region_slab_t;
+
+static const uint32_t region_slot_sizes[] = {128U, 256U, 512U, 1024U, 2040U};
+#define REGION_SIZE_CLASSES (sizeof(region_slot_sizes) / sizeof(region_slot_sizes[0]))
+static pager_region_slab_t *region_partial[REGION_SIZE_CLASSES];
+
+static uint32_t region_full_mask(uint32_t slot_size) {
+    uint32_t count = (4096U - sizeof(pager_region_slab_t)) / slot_size;
+    return (1U << count) - 1U;
+}
+
+static void region_slab_insert(pager_region_slab_t *slab) {
+    pager_region_slab_t **head = &region_partial[slab->size_class];
+    slab->previous = NULL;
+    slab->next = *head;
+    if (*head) (*head)->previous = slab;
+    *head = slab;
+}
+
+static void region_slab_remove(pager_region_slab_t *slab) {
+    if (slab->previous) slab->previous->next = slab->next;
+    else region_partial[slab->size_class] = slab->next;
+    if (slab->next) slab->next->previous = slab->previous;
+}
+
+static pager_region_t *region_slab_allocate(uint32_t size_class) {
+    uint32_t slot_size = region_slot_sizes[size_class];
+    kmutex_lock(&lock);
+    pager_region_slab_t *slab = region_partial[size_class];
+    if (!slab) {
+        uint32_t physical;
+        if (!pager_metadata_alloc(1U, &physical)) {
+            kmutex_unlock(&lock);
+            return NULL;
+        }
+        slab = (pager_region_slab_t *)(uintptr_t)physical;
+        slab->size_class = size_class;
+        slab->used = 0U;
+        region_slab_insert(slab);
+    }
+    uint32_t index = (uint32_t)__builtin_ctz(~slab->used);
+    slab->used |= 1U << index;
+    if (slab->used == region_full_mask(slot_size)) region_slab_remove(slab);
+    pager_region_t *region = (pager_region_t *)((uint8_t *)(slab + 1) + index * slot_size);
+    kmemset(region, 0, slot_size);
+    kmutex_unlock(&lock);
+    return region;
+}
+
+static void region_slab_free(pager_region_t *region) {
+    pager_region_slab_t *slab = (pager_region_slab_t *)((uintptr_t)region & ~(uintptr_t)4095U);
+    kmutex_lock(&lock);
+    uint32_t slot_size = region_slot_sizes[slab->size_class];
+    uint32_t index = ((uintptr_t)region - (uintptr_t)(slab + 1)) / slot_size;
+    bool was_full = slab->used == region_full_mask(slot_size);
+    slab->used &= ~(1U << index);
+    if (was_full) region_slab_insert(slab);
+    if (!slab->used) {
+        region_slab_remove(slab);
+        mm_vm_frame_free((uint32_t)(uintptr_t)slab, 1U);
+    }
+    kmutex_unlock(&lock);
+}
+#endif
+
 static pager_region_t *region_allocate(uint32_t count) {
     if(!count || count>(0xffffffffU-sizeof(pager_region_t)-4095U)/sizeof(pager_page_t))return NULL;
     uint32_t bytes=sizeof(pager_region_t)+count*sizeof(pager_page_t);
+#if BLESK_WINE_PAGER_COMPACT
+    for (uint32_t i = 0; i < REGION_SIZE_CLASSES; ++i) {
+        if (bytes <= region_slot_sizes[i]) return region_slab_allocate(i);
+    }
+#endif
     uint32_t physical=0,pages=(bytes+4095U)/4096U;
     if(!pager_metadata_alloc(pages,&physical))return NULL;
     pager_region_t *r=(pager_region_t *)(uintptr_t)physical;
@@ -310,7 +488,9 @@ static pager_region_t *region_allocate(uint32_t count) {
 static void region_free(pager_region_t *r) {
     file_drop(r->file);
     if(r->metadata_pages)mm_vm_frame_free((uint32_t)(uintptr_t)r,r->metadata_pages);
-
+#if BLESK_WINE_PAGER_COMPACT
+    else region_slab_free(r);
+#endif
 }
 
 bool pager_map(uint32_t pid,uint32_t requested,uint32_t length,uint32_t prot,bool exact,
@@ -340,7 +520,7 @@ bool pager_map_file(uint32_t pid,uint32_t requested,uint32_t length,uint32_t pro
     file_source_t *s=file_sources;bool created=false;
     while(s && s->reference!=reference)s=s->next;
     if(!s) {
-        s=resident_alloc(sizeof(*s));created=s!=NULL;
+        s=file_metadata_alloc();created=s!=NULL;
         if(s){s->reference=reference;s->next=file_sources;file_sources=s;}
     }
     bool ok=s && paging_pager_reserve(pid,requested,length,prot!=0,(prot&2U)!=0,exact,address,skip,context);
@@ -351,7 +531,7 @@ bool pager_map_file(uint32_t pid,uint32_t requested,uint32_t length,uint32_t pro
         (void)counter(pid,true);region_publish(r);
         /* Existing source already holds its own reference. */
         if(!created)vfs_page_reference_release(reference);
-    } else if(created){file_sources=s->next;resident_free(s,sizeof(*s));}
+    } else if(created){file_sources=s->next;file_metadata_free(s);}
     kmutex_unlock(&lock);
     if(!ok)region_free(r);
     return ok;
@@ -402,7 +582,7 @@ bool pager_file_promote(vfs_page_reference_t *reference,vfs_shared_mapping_t *sh
     while(s->chunks) {
         file_chunk_t *c=s->chunks;s->chunks=c->next;
         for(uint32_t n=0;n<64;n++)if(c->frames[n])mm_vm_frame_free(c->frames[n],1);
-        resident_free(c,sizeof(*c));
+        file_metadata_free(c);
     }
     kmutex_unlock(&lock);return true;
 }
@@ -614,8 +794,15 @@ void pager_swap_ids(uint32_t a,uint32_t b) {
     process_stats_t *first=counter(a,false),*second=counter(b,false);
     if(first)first->pid=b;
     if(second)second->pid=a;
+    /* Rebuild after exec exchanges IDs, without reversing lookup priority. */
+    pager_region_t **tails[REGION_LOOKUP_BUCKETS];
+    for(uint32_t i=0;i<REGION_LOOKUP_BUCKETS;i++) {
+        region_lookup[i]=NULL;tails[i]=&region_lookup[i];
+    }
     for(pager_region_t *r=regions;r;r=r->next) {
         if(r->pid==a)r->pid=b;else if(r->pid==b)r->pid=a;
+        uint32_t bucket=region_bucket(r->pid);
+        *tails[bucket]=r;tails[bucket]=&r->lookup_next;r->lookup_next=NULL;
     }
     kmutex_unlock(&lock);
 }
@@ -782,10 +969,35 @@ bool pager_discard(uint32_t pid,uint32_t address,uint32_t length) {
     kmutex_unlock(&lock);return true;
 }
 
+bool pager_ensure_free_frames(uint32_t minimum) {
+    if(minimum>mm_vm_frame_total_pages())return false;
+    if(mm_vm_frame_free_pages()>=minimum)return true;
+    kmutex_lock(&lock);
+    for(uint32_t i=0;i<mm_vm_frame_total_pages() && mm_vm_frame_free_pages()<minimum;i++) {
+        uint32_t frame=0;
+        if(!reclaim(&frame))break;
+        mm_vm_frame_free(frame,1);
+    }
+    bool ok=mm_vm_frame_free_pages()>=minimum;
+    kmutex_unlock(&lock);
+    return ok;
+}
+
 bool pager_clone(uint32_t parent,uint32_t child,uint32_t address,uint32_t length) {
+#if BLESK_WINE_LOW_RAM_EXPERIMENT
+    /* Before pager_map takes the paging spinlock, provide room for its page
+     * tables. Failure is advisory: preserve the original allocation path. */
+    if(mm_physical_top()>=56U*1024U*1024U && mm_physical_top()<72U*1024U*1024U)
+        (void)pager_ensure_free_frames(32U);
+#endif
     uint32_t mapped=0;
-    if(!pager_map(child,address,length,3,true,&mapped,NULL,NULL))return false;
+    if(!pager_map(child,address,length,3,true,&mapped,NULL,NULL)) {
+        kprintf("[LINUX:FORKPAGER] parent=%u child=%u fail=map addr=%x len=%u free=%u\n",
+                parent,child,address,length,mm_vm_frame_free_pages());
+        return false;
+    }
     kmutex_lock(&lock);bool ok=true;
+    const char *failure="missing-page";uint32_t failed_va=address;
     pager_region_t *source=find_region(parent,address),*target=find_region(child,address);
     if(source && source->file) {
         source->file->references++;
@@ -793,18 +1005,25 @@ bool pager_clone(uint32_t parent,uint32_t child,uint32_t address,uint32_t length
     }
     for(uint32_t va=address;ok && va<address+length;va+=4096U) {
         pager_page_t *src=find(parent,va),*dst=find(child,va);
-        if(!src || !dst){ok=false;break;}
+        if(!src || !dst){failed_va=va;ok=false;break;}
         uint32_t entry=paging_pager_entry(parent,va);
         dst->source_frame=src->source_frame;
         if(src->frame || src->slot) {
             __sync_add_and_fetch(&src->pins,1U);
             uint32_t frame=0;
             ok=mm_vm_frame_alloc(1,&frame) || reclaim(&frame);
+            if(!ok)failure="frame-or-reclaim";
             if(ok) {
                 if(src->frame)kmemcpy((void *)(uintptr_t)frame,(void *)(uintptr_t)src->frame,4096);
-                else ok=swap_page_read(src->slot,(void *)(uintptr_t)frame);
-                if(ok)ok=paging_pager_replace(child,va,frame,true);
-                if(ok)dst->frame=frame;else mm_vm_frame_free(frame,1);
+                else {ok=swap_page_read(src->slot,(void *)(uintptr_t)frame);if(!ok)failure="swap-read";}
+                if(ok){ok=paging_pager_replace(child,va,frame,true);if(!ok)failure="install";}
+                if(ok) {
+                    dst->frame=frame;
+#if BLESK_WINE_MEMORY_AUDIT
+                    if (src->frame) ++g_mem_audit_fork_private_copies;
+                    else ++g_mem_audit_fork_swap_ins;
+#endif
+                } else mm_vm_frame_free(frame,1);
             }
             __sync_sub_and_fetch(&src->pins,1U);
         }
@@ -812,10 +1031,20 @@ bool pager_clone(uint32_t parent,uint32_t child,uint32_t address,uint32_t length
             bool cow=(src->source_frame || (source && source->file)) && !src->frame && !src->slot;
             if(cow)ok=paging_process_cow_access(child,va,4096,(entry&4U)!=0,(entry&(2U|0x800U))!=0);
             else ok=paging_process_access(child,va,4096,(entry&4U)!=0,(entry&2U)!=0);
+            if(!ok)failure="protect";
+#if BLESK_WINE_MEMORY_AUDIT
+            if (ok && cow && src->source_frame) ++g_mem_audit_fork_borrowed;
+#endif
         }
+        if(!ok)failed_va=va;
     }
     kmutex_unlock(&lock);
-    if(!ok)(void)pager_unmap(child,address,length);
+    if(!ok) {
+        kprintf("[LINUX:FORKPAGER] parent=%u child=%u fail=%s addr=%x len=%u page=%x free=%u\n",
+                parent,child,failure,address,length,failed_va,mm_vm_frame_free_pages());
+        (void)failure;(void)failed_va; /* host tests may compile out kprintf */
+        (void)pager_unmap(child,address,length);
+    }
     return ok;
 }
 

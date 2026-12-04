@@ -1,3 +1,4 @@
+#include "../../sdk/include/bleskernos_version.h"
 static void nt_ip(const uint8_t a[4]) {kprintf("%u.%u.%u.%u",a[0],a[1],a[2],a[3]);}
 static bool nt_resolve(const char *host,uint8_t address[4],uint32_t timeout) {
     return host && bk_net_resolve(host,address,timeout);
@@ -204,7 +205,7 @@ static int nt_http(int argc,char **argv) {
         nt_url_t parsed;
         if(!nt_url(current,&parsed))break;
         char request[1700];
-        int len=snprintf(request,sizeof(request),"%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: BlesKernOS/0.9\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",headers?"HEAD":"GET",parsed.target,parsed.authority);
+        int len=snprintf(request,sizeof(request),"%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: BlesKernOS/" BLESKERNOS_VERSION "\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",headers?"HEAD":"GET",parsed.target,parsed.authority);
         if(len<0 || (uint32_t)len>=sizeof(request))break;
         int32_t n=bk_net_http_exchange_quiet(current,request,(uint32_t)len,raw,NT_CAP-1,timeout);
         if(n<=0 || (uint32_t)n>=NT_CAP-1)break;

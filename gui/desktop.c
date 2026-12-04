@@ -1,5 +1,6 @@
 #include "../kernel/include/vision_resources.h"
 #include "gui.h"
+#include "damage.h"
 #include "../kernel/include/memory.h"
 #include "../kernel/include/task.h"
 #include "../kernel/include/klock.h"
@@ -144,23 +145,19 @@ bool gui_program_prepare_paint(gui_program_t *program,
         gui_rect_t source_clip = gui_gfx_get_clip(source);
         if (!gui_rect_intersect(screen, source_clip, &copy_rect))
             return false;
-        /* Both buffers must contain the same complete shell before a
-         * clipped callback. Otherwise alternating clips resurrect an older
-         * popup/background from the previous staging buffer. Client pixels
-         * belong to the window layer and must not enter the shell cache. */
-        if (program->paint_cache_indexed) {
-            uint8_t *cache = (uint8_t *)program->paint_cache.pixels;
-            for (uint32_t i=0; i<(uint32_t)source->pitch*source->height; i++)
-                program->paint_staging.pixels[i] = content_rgb332_to_888(cache[i]);
-        } else kmemcpy(program->paint_staging.pixels, program->paint_cache.pixels,
-                (size_t)source->pitch * source->height * sizeof(uint32_t));
-        if (program->scene_owner) {
-            uint32_t count = program->paint_overlay_count > 12U ? 12U : program->paint_overlay_count;
-            /* The first rectangle is the permanent Deskbar; only old popups
-             * need restoration outside the requested damage rectangle. */
-            for (uint32_t i = 1; i < count; i++)
-                copy_rect = gui_rect_union(copy_rect, program->paint_overlays[i]);
-            if (!gui_rect_intersect(screen, copy_rect, &copy_rect)) return false;
+        /* Shell popups retain their cached pixels too. Their painter expands
+         * damage only for added/removed geometry, rather than including every
+         * open popup on every hover. */
+    }
+    /* Only the paint clip is consumed by the callback and publication.
+     * ARGB buffers are kept in sync by finish_paint; indexed staging only
+     * needs palette expansion inside this clip. Never seed it with client pixels. */
+    if (program->paint_ready && program->paint_cache_indexed) {
+        for (int y = copy_rect.y; y < copy_rect.y + copy_rect.h; y++) {
+            uint32_t index = (uint32_t)y * source->pitch + (uint32_t)copy_rect.x;
+            const uint8_t *cache = (const uint8_t *)program->paint_cache.pixels;
+            for (int x = 0; x < copy_rect.w; x++)
+                program->paint_staging.pixels[index+x] = content_rgb332_to_888(cache[index+x]);
         }
     }
     program->staging_overlay_count = 0;
@@ -203,18 +200,31 @@ void gui_program_composite_paint(const gui_program_t *program,
 }
 
 void gui_program_finish_paint(gui_program_t *program) {
-    gui_surface_t swap;
-    if (!program || !program->paint_staging.pixels) return;
-    if (program->paint_cache_indexed) {
-        uint8_t *cache = (uint8_t *)program->paint_cache.pixels;
-        for (uint32_t i=0; i<(uint32_t)program->paint_staging.pitch*program->paint_staging.height; i++)
-            cache[i] = content_rgb888_to_332(program->paint_staging.pixels[i]);
-        program->paint_cache.clip = program->paint_staging.clip;
-    } else {
-        swap = program->paint_cache;
+    if (!program || !program->paint_staging.pixels || !program->paint_cache.pixels) return;
+    gui_rect_t clip;
+    gui_surface_t *staging = &program->paint_staging;
+    if (!gui_rect_intersect((gui_rect_t){0, 0, staging->width, staging->height},
+                            gui_gfx_get_clip(staging), &clip)) return;
+    if (!program->paint_cache_indexed) {
+        /* Publish an immutable complete buffer atomically as before. Only
+         * the newly painted clip differs in the old buffer: repair that clip
+         * while paint_pending still prevents another producer from using it.
+         * Both buffers now agree outside the next callback's clip too. */
+        gui_surface_t swap = program->paint_cache;
         program->paint_cache = program->paint_staging;
         program->paint_staging = swap;
     }
+    for (int y = clip.y; y < clip.y + clip.h; y++) {
+        uint32_t index = (uint32_t)y * program->paint_cache.pitch + (uint32_t)clip.x;
+        if (program->paint_cache_indexed) {
+            uint8_t *cache = (uint8_t *)program->paint_cache.pixels;
+            for (int x = 0; x < clip.w; x++)
+                cache[index+x] = content_rgb888_to_332(program->paint_staging.pixels[index+x]);
+        } else kmemcpy(program->paint_staging.pixels + index,
+                       program->paint_cache.pixels + index,
+                       (size_t)clip.w * sizeof(uint32_t));
+    }
+    program->paint_cache.clip = clip;
     program->paint_overlay_count = program->staging_overlay_count > 12U
         ? 12U : program->staging_overlay_count;
     kmemcpy(program->paint_overlays, program->staging_overlays,
@@ -929,6 +939,60 @@ bool gui_desktop_request_owner_paint(gui_desktop_t *desktop,
     return found;
 }
 
+/* Queue client work before the presentation deadline. A queued callback
+ * consumes the dirty bit; subsequent invalidations during it are distinct
+ * work and must survive both composition and callback completion. */
+static void gui_window_request_content(gui_desktop_t *desktop,
+                                        gui_window_t *window,
+                                        gui_surface_t *surface) {
+    if ((!window->dirty && !window->content_repaint) || desktop->drag_window == window) return;
+    if (window->content_pending) {
+        window->content_repaint = true;
+        return;
+    }
+    gui_surface_t *staging = NULL;
+    if (!gui_window_begin_content_paint(window, surface, &staging) || !staging)
+        return;
+    uint32_t arguments[3] = {(uint32_t)(uintptr_t)window,
+        (uint32_t)(uintptr_t)staging,
+        (uint32_t)(uintptr_t)window->content_context};
+    /* A content-only request has no new pixels yet. Keep lifecycle/widget
+     * damage, but do not compose the old client buffer just to wake its
+     * painter. Completion records damage after the new buffer is published. */
+    bool visual_dirty = window->dirty;
+    if (visual_dirty) gui_desktop_invalidate_overlay_rect(desktop, window->bounds);
+    window->dirty = false;
+    window->content_pending = true;
+    window->content_repaint = false;
+    if (!task_queue_window_upcall(window, window->content_pid,
+            (uint32_t)(uintptr_t)window->content_paint,
+            arguments, 3, NULL, 0, -2)) {
+        window->content_pending = false;
+        window->dirty = visual_dirty;
+        window->content_repaint = true;
+        gui_window_end_content_paint(window);
+    }
+}
+
+void gui_desktop_prepare_window_content(gui_desktop_t *desktop) {
+    if (!desktop || !desktop->surface.pixels) return;
+    gui_rect_t screen = {0, 0, desktop->surface.width, desktop->surface.height};
+    for (gui_window_t *w = desktop->first_window; w; w = w->next) {
+        gui_rect_t visible;
+        if (!w->visible || w->streaming_content || !w->content_paint ||
+            !w->content_pid || !gui_rect_intersect(w->bounds, screen, &visible)) continue;
+        /* The <=16-MiB fallback paints the desktop itself. Keep its callback
+         * in the presentation phase; only private staging can be prefetched. */
+        if (!w->compact_content && mm_physical_top() <= 16U * 1024U * 1024U)
+            continue;
+#ifdef BLES_VISION_SERVICE
+        /* Server-local callbacks remain synchronous with their painter. */
+        if (w->content_pid == task_current_pid()) continue;
+#endif
+        gui_window_request_content(desktop, w, &desktop->surface);
+    }
+}
+
 static void gui_desktop_paint_windows_layer(gui_desktop_t *desktop,
                                             gui_surface_t *surface) {
     gui_window_t *window;
@@ -943,6 +1007,7 @@ static void gui_desktop_paint_windows_layer(gui_desktop_t *desktop,
     while (window) {
         bool intersects = window->visible &&
             gui_rect_intersect(window->bounds, screen, &win_clip);
+        if(intersects && gui_gpu_compositor_reuse_window(window,surface))goto captured_window;
         if (intersects)
             gui_window_paint(surface, window, screen);
         if (intersects && window->streaming_content && window->stream_ready) {
@@ -961,34 +1026,8 @@ static void gui_desktop_paint_windows_layer(gui_desktop_t *desktop,
                 } else
 #endif
                 {
-                bool dragging = desktop->drag_window == window;
                 gui_window_paint_cached_content(surface, window, screen);
-                if (window->dirty && window->content_pending) {
-                    if (!dragging) window->content_repaint = true;
-                } else if (window->dirty && !dragging) {
-                    gui_surface_t *staging = NULL;
-                    uint32_t arguments[3] = {
-                        (uint32_t)(uintptr_t)window,
-                        0U,
-                        (uint32_t)(uintptr_t)window->content_context};
-                    if (gui_window_begin_content_paint(window, surface,
-                            &staging))
-                        arguments[1] = (uint32_t)(uintptr_t)staging;
-                    if (staging) {
-                        /* Publish before waking the producer: an AP may
-                         * finish the callback before this syscall returns. */
-                        window->content_pending = true;
-                        window->content_repaint = false;
-                    }
-                    if (!staging || !task_queue_window_upcall(window,
-                            window->content_pid,
-                            (uint32_t)(uintptr_t)window->content_paint,
-                            arguments, 3, NULL, 0, -2)) {
-                        window->content_pending = false;
-                        if (staging) gui_window_end_content_paint(window);
-                        window->content_repaint = true;
-                    }
-                }
+                gui_window_request_content(desktop, window, surface);
                 }
             } else {
                 saved_clip = gui_gfx_get_clip(surface);
@@ -1002,11 +1041,75 @@ static void gui_desktop_paint_windows_layer(gui_desktop_t *desktop,
             }
         }
         if (intersects) gui_window_paint_widgets(surface, window, screen);
+captured_window:
         if (intersects) gui_gpu_compositor_capture_window(window, surface);
         if (intersects) gui_window_paint_menus(surface, window);
         window = window->next;
     }
 }
+
+/* The shell is below opaque software windows. Do not fetch cached wallpaper
+ * pixels that the very next layer will overwrite. Keep the GPU capture path
+ * complete, and leave shell popups/overlays on their normal topmost path. */
+static void gui_desktop_composite_shell(gui_desktop_t *desktop,
+                                        const gui_program_t *program) {
+    gui_surface_t *surface = &desktop->surface;
+    gui_rect_t saved = gui_gfx_get_clip(surface), covered = {0,0,0,0};
+    if (program->scene_owner && !gui_gpu_compositor_needed(desktop)) {
+        for (const gui_window_t *w = desktop->first_window; w; w = w->next) {
+            gui_rect_t overlap;
+            if (w->visible && !w->minimized &&
+                gui_rect_intersect(saved, w->bounds, &overlap) &&
+                gui_damage_area(overlap) > gui_damage_area(covered))
+                covered = overlap;
+        }
+    }
+    gui_rect_t pieces[4];
+    uint8_t count = gui_rect_subtract(saved, covered, pieces);
+    for (uint8_t i = 0; i < count; ++i) {
+        gui_gfx_set_clip(surface, pieces[i]);
+        gui_program_composite_paint(program, surface);
+    }
+    gui_gfx_set_clip(surface, saved);
+}
+
+#ifdef BLES_VISION_SERVICE
+static bool gui_desktop_paint_local_program(gui_desktop_t *desktop,
+                                           gui_program_t *program) {
+    gui_surface_t *source = &desktop->surface;
+    gui_surface_t *cache = &program->paint_cache;
+    gui_rect_t screen = {0, 0, source->width, source->height};
+    gui_rect_t clip = screen;
+    if (gui_display_color_depth() == 8U) return false;
+    if (!gui_program_cache_size(program, source)) return false;
+    if (program->paint_staging.pixels) {
+        kfree(program->paint_staging.pixels);
+        kmemset(&program->paint_staging, 0, sizeof(program->paint_staging));
+    }
+    if (program->paint_ready) {
+        if (!gui_rect_intersect(screen, gui_gfx_get_clip(source), &clip))
+            return true;
+    } else {
+        kmemcpy(cache->pixels, source->pixels,
+                (size_t)source->pitch * source->height * sizeof(uint32_t));
+    }
+
+    /* Vision owns both the callback and the compositor during this frame.
+     * External producers still need a separate, unpublished staging surface. */
+    program->paint_pending = true;
+    program->staging_overlay_count = 0;
+    gui_gfx_set_clip(cache, clip);
+    program->paint(program, desktop, cache);
+    program->paint_overlay_count = program->staging_overlay_count > 12U
+        ? 12U : program->staging_overlay_count;
+    kmemcpy(program->paint_overlays, program->staging_overlays,
+            program->paint_overlay_count * sizeof(gui_rect_t));
+    program->paint_requested = false;
+    program->paint_pending = false;
+    program->paint_ready = true;
+    return true;
+}
+#endif
 
 static void gui_desktop_paint_program_entry(gui_desktop_t *desktop,
                                              gui_program_t *program) {
@@ -1018,6 +1121,7 @@ static void gui_desktop_paint_program_entry(gui_desktop_t *desktop,
     if (program->callback_pid == task_current_pid()) {
         gui_surface_t *staging = NULL;
         if (program->paint_requested && !program->paint_pending &&
+            !gui_desktop_paint_local_program(desktop, program) &&
             gui_program_prepare_paint(program, &desktop->surface, &staging)) {
             program->paint_pending = true;
             program->paint(program, desktop, staging);
@@ -1025,7 +1129,7 @@ static void gui_desktop_paint_program_entry(gui_desktop_t *desktop,
             gui_program_finish_paint(program);
         }
         if (program->paint_ready)
-            gui_program_composite_paint(program, &desktop->surface);
+            gui_desktop_composite_shell(desktop, program);
         return;
     }
 #endif
@@ -1035,7 +1139,7 @@ static void gui_desktop_paint_program_entry(gui_desktop_t *desktop,
          * cache. Keep it visible until the producer publishes its next frame,
          * just as window content does: slow savers otherwise vanish/flicker. */
         if (program->paint_ready)
-            gui_program_composite_paint(program, &desktop->surface);
+            gui_desktop_composite_shell(desktop, program);
         if (program->paint_requested && !program->paint_pending &&
             gui_program_prepare_paint(program, &desktop->surface, &staging)) {
             uint32_t arguments[3] = {
@@ -1078,6 +1182,7 @@ void gui_desktop_paint_programs(gui_desktop_t *desktop) {
     gui_program_t *program;
 
     if (!desktop) return;
+    gui_gpu_compositor_begin_frame(desktop,&desktop->surface);
 
     /* Layer 0: Vision shell.  It is asynchronous and changes only when the
      * shell itself changes. */
@@ -1092,6 +1197,7 @@ void gui_desktop_paint_programs(gui_desktop_t *desktop) {
             return;
     }
 
+    gui_gpu_compositor_capture_background(&desktop->surface);
     /* Layer 1: application windows.  Keep this hot raster/composition path in
      * the compositor for now instead of bouncing every client update through
      * Vision.  Vision still owns desktop policy and the shell; v4 can move
@@ -1157,13 +1263,17 @@ static void gui_desktop_record_damage(gui_desktop_t *desktop,
                           desktop->surface.height};
     if (!gui_rect_intersect(screen, rect, &clipped)) return;
 
+    uint32_t damage_flags = kspin_lock_irqsave(&desktop->damage_lock);
     desktop->dirty_generation++;
+    if (!desktop->dirty_valid) desktop->damage_count = 0;
+    gui_damage_add(desktop->damage_rects, &desktop->damage_count, clipped);
     if (desktop->dirty_valid)
         desktop->dirty_rect = gui_rect_union(desktop->dirty_rect, clipped);
     else {
         desktop->dirty_rect = clipped;
         desktop->dirty_valid = true;
     }
+    kspin_unlock_irqrestore(&desktop->damage_lock, damage_flags);
 
     /* Vision v3.6 owns only the shell layer (wallpaper, desktop icons and
      * Deskbar), not application pixels.  Application/window damage must not
@@ -1222,6 +1332,11 @@ void gui_desktop_publish_program_rect(gui_desktop_t *desktop,
                                       const gui_program_t *program,
                                       gui_rect_t rect) {
     gui_desktop_record_damage(desktop, rect, program);
+}
+
+void gui_desktop_invalidate_outline(gui_desktop_t *desktop,gui_rect_t bounds) {
+    gui_rect_t regions[4];uint8_t count=gui_outline_regions(bounds,regions);
+    for(uint8_t i=0;i<count;i++)gui_desktop_invalidate_overlay_rect(desktop,regions[i]);
 }
 
 void gui_desktop_invalidate_all(gui_desktop_t *desktop) {
@@ -1481,7 +1596,7 @@ static void gui_desktop_start_window_outline_animation(
     if (!desktop) return;
     if (!duration_ticks) duration_ticks = 1U;
     if (desktop->minimize_animation_active)
-        gui_desktop_invalidate_overlay_rect(desktop, desktop->minimize_animation_bounds);
+        gui_desktop_invalidate_outline(desktop, desktop->minimize_animation_bounds);
     desktop->minimize_animation_active = true;
     desktop->minimize_animation_from = from;
     desktop->minimize_animation_to = to;
@@ -1489,8 +1604,8 @@ static void gui_desktop_start_window_outline_animation(
     desktop->minimize_animation_start_tick = start_tick;
     desktop->minimize_animation_duration_ticks = duration_ticks;
     desktop->minimize_animation_restore_window_id = restore_window_id;
-    gui_desktop_invalidate_overlay_rect(desktop, from);
-    gui_desktop_invalidate_overlay_rect(desktop, to);
+    gui_desktop_invalidate_outline(desktop, from);
+    gui_desktop_invalidate_outline(desktop, to);
     gui_request_paint();
 }
 
@@ -1541,8 +1656,8 @@ bool gui_desktop_tick_minimize_animation(gui_desktop_t *desktop,
         desktop->minimize_animation_bounds = desktop->minimize_animation_to;
         desktop->minimize_animation_active = false;
         desktop->minimize_animation_restore_window_id = 0U;
-        gui_desktop_invalidate_overlay_rect(desktop, old_bounds);
-        gui_desktop_invalidate_overlay_rect(desktop, desktop->minimize_animation_to);
+        gui_desktop_invalidate_outline(desktop, old_bounds);
+        gui_desktop_invalidate_outline(desktop, desktop->minimize_animation_to);
 
         if (restore_window_id) {
             gui_window_t *window =
@@ -1578,8 +1693,8 @@ bool gui_desktop_tick_minimize_animation(gui_desktop_t *desktop,
         return false;
 
     desktop->minimize_animation_bounds = next;
-    gui_desktop_invalidate_overlay_rect(desktop, old_bounds);
-    gui_desktop_invalidate_overlay_rect(desktop, next);
+    gui_desktop_invalidate_outline(desktop, old_bounds);
+    gui_desktop_invalidate_outline(desktop, next);
     gui_request_paint();
     return true;
 }

@@ -981,12 +981,6 @@ static void deskbar_focus_window(gui_desktop_t *desktop, gui_window_t *window) {
     gui_desktop_focus_window(desktop, window);
 }
 
-#ifndef BLES_ARCH_ARM32_RPI3
-static inline void deskbar_outw(uint16_t port, uint16_t value) {
-    __asm__ volatile ("outw %0, %1" : : "a"(value), "Nd"(port));
-}
-#endif
-
 static void deskbar_power_off(void) {
 #ifdef BLES_ARCH_ARM32_RPI3
     /* Firmware power management is platform-specific and will be wired to
@@ -994,11 +988,9 @@ static void deskbar_power_off(void) {
     kprintf("[DESKBAR] power-off requested (ARM backend pending)\n");
     return;
 #else
-    cli();
-    deskbar_outw(0x604, 0x2000);
-    deskbar_outw(0xB004, 0x2000);
-    deskbar_outw(0x4004, 0x3400);
-    for (;;) __asm__ volatile ("hlt");
+    /* Vision is a user process. The kernel owns firmware discovery, storage
+     * sync and privileged PM1 writes; CLI/OUT here raised #GP in Ring 3. */
+    bk_sys_shutdown();
 #endif
 }
 

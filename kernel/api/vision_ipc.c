@@ -16,9 +16,18 @@ static uint32_t server_pid,sequence;
 static bool activated;
 /* Server and client reply slots use different event keys. */
 static uint32_t server_event;
-void vision_ipc_notify_native_gpu(void) {
-    (void)task_event_signal((uint32_t)(uintptr_t)&server_event);
+static bool work_pending;
+void vision_ipc_notify_work(void) {
+    uint32_t flags=kspin_lock_irqsave(&lock);
+    /* Input can arrive much faster than frames. One latched notification is
+     * sufficient until the server consumes it; do not scan the task table
+     * for every coalesced mouse packet or repeated client invalidation. */
+    bool wake=!work_pending && server_pid!=0U;
+    work_pending=true;
+    kspin_unlock_irqrestore(&lock,flags);
+    if(wake)(void)task_event_signal((uint32_t)(uintptr_t)&server_event);
 }
+void vision_ipc_notify_native_gpu(void) { vision_ipc_notify_work(); }
 
 bool vision_ipc_routes_user(void) {
     return activated && task_current_is_user() &&
@@ -26,13 +35,13 @@ bool vision_ipc_routes_user(void) {
 }
 void vision_ipc_server_online(uint32_t pid) {
     uint32_t flags=kspin_lock_irqsave(&lock);
-    server_pid=pid;activated=true;
+    server_pid=pid;activated=true;work_pending=false;
     kspin_unlock_irqrestore(&lock,flags);
 }
 void vision_ipc_server_offline(uint32_t pid) {
     uint32_t flags=kspin_lock_irqsave(&lock);
     if(server_pid==pid) {
-        server_pid=0;
+        server_pid=0;work_pending=false;
         for(uint32_t i=0;i<VISION_IPC_SLOTS;i++)
             if(slots[i].state==1U || slots[i].state==2U) {
                 slots[i].state=3U;slots[i].result=0;
@@ -96,6 +105,9 @@ void bk_vision_ipc_wait(uint32_t timeout_ticks) {
     uint32_t key=(uint32_t)(uintptr_t)&server_event;
     bool armed=task_event_wait_prepare(key),pending=false;
     uint32_t flags=kspin_lock_irqsave(&lock);
+    /* Content invalidations have no IPC slot. Retain notifications that
+     * arrive before prepare(), just as queued requests are retained. */
+    pending=work_pending;work_pending=false;
     for(uint32_t i=0;i<VISION_IPC_SLOTS;i++)if(slots[i].state==1U) {
         pending=true;break;
     }

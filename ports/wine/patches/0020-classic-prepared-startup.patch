@@ -1,0 +1,227 @@
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -865,8 +865,157 @@
+     RegCloseKey( key );
+ }
+ 
+-static void create_volatile_environment_registry_key(void)
+-{
++struct prepared_profile_folders
++{
++    WCHAR profile[MAX_PATH], roaming[MAX_PATH], local[MAX_PATH];
++};
++
++static BOOL prepared_profile_marker(void)
++{
++    static const char marker[] = "bles-prepared-profile-v1\n";
++    static const WCHAR suffix[] = L"\\.bles-prepared-profile-v1";
++    const WCHAR *config_dir = _wgetenv( L"WINECONFIGDIR" );
++    char buffer[sizeof(marker)];
++    WCHAR *path;
++    int fd, size;
++
++    if (!config_dir || !(path = malloc( wcslen(config_dir) * sizeof(WCHAR) + sizeof(suffix) )))
++        return FALSE;
++    wcscpy( path, config_dir );
++    wcscat( path, suffix );
++    fd = _wopen( path, O_RDONLY | O_BINARY );
++    free( path );
++    if (fd == -1) return FALSE;
++    size = read( fd, buffer, sizeof(buffer) );
++    close( fd );
++    return size == sizeof(marker) - 1 && !memcmp( buffer, marker, sizeof(marker) - 1 );
++}
++
++static BOOL registry_string_matches( HKEY key, const WCHAR *name, DWORD expected_type,
++                                     const WCHAR *expected )
++{
++    WCHAR value[MAX_PATH];
++    DWORD size = sizeof(value), type;
++    DWORD expected_size = (wcslen(expected) + 1) * sizeof(WCHAR);
++
++    return !RegQueryValueExW( key, name, NULL, &type, (BYTE *)value, &size ) &&
++           type == expected_type && size == expected_size && !memcmp( value, expected, size );
++}
++
++static BOOL registry_value_missing( HKEY key, const WCHAR *name )
++{
++    return RegQueryValueExW( key, name, NULL, NULL, NULL, NULL ) == ERROR_FILE_NOT_FOUND;
++}
++
++static BOOL existing_profile_directory( const WCHAR *name )
++{
++    DWORD attributes = GetFileAttributesW( name );
++    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
++}
++
++static BOOL read_prepared_profile_folders( struct prepared_profile_folders *paths )
++{
++    static const WCHAR profile_id[] = L"{5E6C858F-0E22-4760-9AFE-EA3317B67173}";
++    static const WCHAR usershell[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
++    static const WCHAR shell[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
++    static const WCHAR profile_list[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList";
++    WCHAR system[MAX_PATH], username[MAX_PATH], profiles[] = L"C:\\users";
++    DWORD size = ARRAY_SIZE(username), system_len;
++    HKEY key;
++    BOOL matches;
++    int len;
++
++    system_len = GetSystemDirectoryW( system, ARRAY_SIZE(system) );
++    if (system_len < 4 || system_len >= ARRAY_SIZE(system) || system[1] != ':' || system[2] != '\\' ||
++        !GetUserNameW( username, &size ) || !username[0] || wcspbrk( username, L"\\/:%" ))
++        return FALSE;
++    profiles[0] = system[0];
++    len = swprintf( paths->profile, MAX_PATH, L"%s\\%s", profiles, username );
++    if (len < 0 || len >= MAX_PATH) return FALSE;
++    len = swprintf( paths->roaming, MAX_PATH, L"%s\\AppData\\Roaming", paths->profile );
++    if (len < 0 || len >= MAX_PATH) return FALSE;
++    len = swprintf( paths->local, MAX_PATH, L"%s\\AppData\\Local", paths->profile );
++    if (len < 0 || len >= MAX_PATH) return FALSE;
++
++    /* Accept the profile produced by the installer. Redirection, overrides,
++     * a missing directory or an out-of-date Shell Folders mirror all require
++     * the normal Wine code, with its directory creation and registry writes. */
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, profile_list, 0, KEY_QUERY_VALUE, &key )) return FALSE;
++    matches = registry_string_matches( key, L"ProfilesDirectory", REG_EXPAND_SZ, profiles );
++    RegCloseKey( key );
++    if (!matches) return FALSE;
++
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, usershell, 0, KEY_QUERY_VALUE, &key )) return FALSE;
++    matches = registry_value_missing( key, profile_id ) &&
++              registry_string_matches( key, L"AppData", REG_EXPAND_SZ, L"%USERPROFILE%\\AppData\\Roaming" ) &&
++              registry_string_matches( key, L"Local AppData", REG_EXPAND_SZ, L"%USERPROFILE%\\AppData\\Local" );
++    RegCloseKey( key );
++    if (!matches) return FALSE;
++
++    if (RegOpenKeyExW( HKEY_LOCAL_MACHINE, usershell, 0, KEY_QUERY_VALUE, &key )) return FALSE;
++    matches = registry_value_missing( key, profile_id );
++    RegCloseKey( key );
++    if (!matches) return FALSE;
++
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, shell, 0, KEY_QUERY_VALUE, &key )) return FALSE;
++    matches = registry_string_matches( key, L"AppData", REG_SZ, paths->roaming ) &&
++              registry_string_matches( key, L"Local AppData", REG_SZ, paths->local );
++    RegCloseKey( key );
++    return matches && existing_profile_directory( paths->profile ) &&
++           existing_profile_directory( paths->roaming ) && existing_profile_directory( paths->local );
++}
++
++static HRESULT get_volatile_folder( int folder, const WCHAR *prepared, WCHAR *path )
++{
++    if (!prepared)
++        return SHGetFolderPathW( NULL, folder | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
++    wcscpy( path, prepared );
++    return S_OK;
++}
++
++static BOOL prepared_wininet_settings( const struct prepared_profile_folders *paths )
++{
++    static const WCHAR usershell[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders";
++    static const WCHAR shell[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
++    static const WCHAR settings[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
++    static const struct { const WCHAR *name, *leaf; } cache[] =
++    {
++        {L"Cache", L"INetCache"}, {L"History", L"History"}, {L"Cookies", L"INetCookies"},
++    };
++    HKEY configured, resolved, internet;
++    DWORD size = sizeof(DWORD), type, proxy;
++    BOOL ready = TRUE;
++
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, settings, 0, KEY_QUERY_VALUE, &internet )) return FALSE;
++    ready = !RegQueryValueExW( internet, L"ProxyEnable", NULL, &type, (BYTE *)&proxy, &size ) &&
++            type == REG_DWORD && size == sizeof(proxy);
++    RegCloseKey( internet );
++    if (!ready || RegOpenKeyExW( HKEY_CURRENT_USER, usershell, 0, KEY_QUERY_VALUE, &configured )) return FALSE;
++    if (RegOpenKeyExW( HKEY_CURRENT_USER, shell, 0, KEY_QUERY_VALUE, &resolved ))
++    {
++        RegCloseKey( configured );
++        return FALSE;
++    }
++
++    for (unsigned int i = 0; ready && i < ARRAY_SIZE(cache); i++)
++    {
++        WCHAR raw[MAX_PATH], path[MAX_PATH];
++        int raw_len = swprintf( raw, MAX_PATH, L"%%USERPROFILE%%\\AppData\\Local\\Microsoft\\Windows\\%s", cache[i].leaf );
++        int path_len = swprintf( path, MAX_PATH, L"%s\\Microsoft\\Windows\\%s", paths->local, cache[i].leaf );
++        ready = raw_len >= 0 && raw_len < MAX_PATH && path_len >= 0 && path_len < MAX_PATH &&
++                registry_string_matches( configured, cache[i].name, REG_EXPAND_SZ, raw ) &&
++                registry_string_matches( resolved, cache[i].name, REG_SZ, path ) &&
++                existing_profile_directory( path );
++    }
++    RegCloseKey( resolved );
++    RegCloseKey( configured );
++    return ready;
++}
++
++static void create_volatile_environment_registry_key(BOOL prepared_boot, BOOL *defer_wininet)
++{
++    struct prepared_profile_folders paths;
++    BOOL requested, prepared;
+     WCHAR path[MAX_PATH];
+     WCHAR computername[MAX_COMPUTERNAME_LENGTH + 1 + 2];
+     DWORD size;
+@@ -877,8 +1026,12 @@
+                          KEY_ALL_ACCESS, NULL, &hkey, NULL ))
+         return;
+ 
++    requested = prepared_boot && prepared_profile_marker();
++    prepared = requested && read_prepared_profile_folders( &paths ) && prepared_wininet_settings( &paths );
++    if (requested && !prepared) TRACE_(wine_startup)("wineboot prepared profile folders rejected\n");
++    if (prepared) TRACE_(wine_startup)("wineboot prepared profile folders accepted\n");
+     TRACE_(wine_startup)("wineboot AppData path\n");
+-    hr = SHGetFolderPathW( NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
++    hr = get_volatile_folder( CSIDL_APPDATA, prepared ? paths.roaming : NULL, path );
+     TRACE_(wine_startup)("wineboot AppData path done\n");
+     if (SUCCEEDED(hr)) set_reg_value( hkey, L"APPDATA", path );
+ 
+@@ -887,7 +1040,7 @@
+     /* Write the profile path's drive letter and directory components into
+      * HOMEDRIVE and HOMEPATH respectively. */
+     TRACE_(wine_startup)("wineboot profile path\n");
+-    hr = SHGetFolderPathW( NULL, CSIDL_PROFILE | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
++    hr = get_volatile_folder( CSIDL_PROFILE, prepared ? paths.profile : NULL, path );
+     TRACE_(wine_startup)("wineboot profile path done\n");
+     if (SUCCEEDED(hr))
+     {
+@@ -903,7 +1056,7 @@
+     set_reg_value( hkey, L"HOMESHARE", L"" );
+ 
+     TRACE_(wine_startup)("wineboot LocalAppData path\n");
+-    hr = SHGetFolderPathW( NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, path );
++    hr = get_volatile_folder( CSIDL_LOCAL_APPDATA, prepared ? paths.local : NULL, path );
+     TRACE_(wine_startup)("wineboot LocalAppData path done\n");
+     if (SUCCEEDED(hr))
+         set_reg_value( hkey, L"LOCALAPPDATA", path );
+@@ -919,6 +1072,7 @@
+ 
+     set_reg_value( hkey, L"SESSIONNAME", L"Console" );
+     RegCloseKey( hkey );
++    *defer_wininet = prepared;
+ }
+ 
+ static const WCHAR *get_known_dll_ntdir( WORD machine )
+@@ -1815,6 +1969,7 @@
+     /* First, set the current directory to SystemRoot */
+     int i, j;
+     BOOL end_session, force, init, kill, restart, shutdown, update;
++    BOOL defer_wininet = FALSE;
+     HANDLE event;
+     OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING nameW = RTL_CONSTANT_STRING( L"\\KernelObjects\\__wineboot_event" );
+@@ -1938,11 +2093,14 @@
+     TRACE_(wine_startup)("wineboot prefix check done\n");
+ 
+     TRACE_(wine_startup)("wineboot volatile environment begin\n");
+-    create_volatile_environment_registry_key();
++    create_volatile_environment_registry_key( init && !update && !kill && !restart, &defer_wininet );
+     TRACE_(wine_startup)("wineboot KnownDLLs begin\n");
+     create_known_dlls();
+     TRACE_(wine_startup)("wineboot WinINet begin\n");
+-    initialize_internet();
++    if (defer_wininet)
++        TRACE_(wine_startup)("wineboot prepared WinINet deferred\n");
++    else
++        initialize_internet();
+     TRACE_(wine_startup)("wineboot RunOnce begin\n");
+ 
+     ProcessRunKeys( HKEY_LOCAL_MACHINE, L"RunOnce", TRUE, TRUE );

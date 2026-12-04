@@ -16,6 +16,7 @@
 #define VFS_O_CREATE 0x0010
 #define VFS_O_TRUNC  0x0020
 #define VFS_O_DIRECTORY 0x0040
+#define VFS_O_EXCL   0x0080
 
 /* Successful namespace/data operations, observed while KDOMAIN_VFS is held.
  * A sink must not block or call back into VFS. renamed is non-NULL for a
@@ -71,12 +72,38 @@ const char *vfs_getcwd(void);
 bool vfs_chdir(const char *path);
 bool vfs_listdir(const char *path, vfs_dir_entry_t *entries, uint32_t max_entries, uint32_t *count);
 int vfs_open(const char *path, uint32_t flags);
+/* Caller must hold KDOMAIN_VFS throughout resolution and the operation.
+ * This confines a relative path to an existing directory, resolving links.
+ * The caller is still responsible for authorizing the chosen root and flags. */
+int vfs_open_confined(const char *root, const char *relative, uint32_t flags);
+bool vfs_listdir_confined(const char *root, const char *relative,
+                          vfs_dir_entry_t *entries, uint32_t max_entries, uint32_t *count);
+bool vfs_listdir_page_confined(const char *root, const char *relative, uint32_t start,
+                               vfs_dir_entry_t *entries, uint32_t capacity, uint32_t *count, bool *more);
+bool vfs_mkdir_confined(const char *root, const char *relative);
+bool vfs_remove_confined(const char *root, const char *relative);
+bool vfs_rename_confined(const char *root, const char *old_relative, const char *new_relative);
+bool vfs_finish_confined(const char *root, const char *temporary, const char *destination,
+                         int fd, bool commit);
+int vfs_confined_anchor_open(const char *root);
+bool vfs_confined_anchor_retain(int anchor);
+int vfs_open_anchored(int anchor, const char *relative, uint32_t flags);
+bool vfs_listdir_page_anchored(int anchor, const char *relative, uint32_t start,
+                               vfs_dir_entry_t *entries, uint32_t capacity, uint32_t *count, bool *more);
+bool vfs_mkdir_anchored(int anchor, const char *relative);
+bool vfs_remove_anchored(int anchor, const char *relative);
+bool vfs_rename_anchored(int anchor, const char *from, const char *to);
+bool vfs_finish_anchored(int anchor, const char *temp, const char *dest, int fd, bool commit);
 int vfs_read(int fd, void *buffer, uint32_t size);
 int vfs_write(int fd, const void *buffer, uint32_t size);
 /* BLES_WINE_SFX_IO_CACHE_FIX_20260723: commit the coherent per-open FAT cache. */
 bool vfs_flush(int fd);
 bool vfs_sync_all(void);
 bool vfs_close(int fd);
+/* Ownership tracking for native API handles on remote mounts only. */
+void vfs_remote_note_native_owner(int fd,uint32_t process_id);
+bool vfs_remote_native_close(int fd,uint32_t process_id);
+void vfs_remote_native_process_cleanup(uint32_t process_id);
 bool vfs_retain(int fd);
 int32_t vfs_status_flags(int fd);
 bool vfs_set_status_flags(int fd,uint32_t flags);

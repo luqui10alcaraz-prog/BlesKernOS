@@ -62,7 +62,7 @@ int main(void) {
     puts("PASS borrowed spaces receive shootdowns; stale CR3 reloads; concurrent edits remain unacknowledged");
 }
 '''
-replace=src[src.index('bool paging_pager_replace('):src.index('\nuint32_t paging_process_owner(')]
+replace=src[src.index('bool paging_pager_write_protect('):src.index('\nuint32_t paging_process_owner(')]
 strict=r'''
 #include <stdint.h>
 #include <stdbool.h>
@@ -88,6 +88,25 @@ static uint32_t paging_kick_generation(uint32_t pid){(void)pid;return 2;}
 static bool paging_wait_generation(uint32_t g,uint32_t m,uint32_t p){(void)g;(void)m;(void)p;return acknowledge;}
 ''' + replace + r'''
 int main(void){
+ table[6]=0x12345000U|0x567U;
+ acknowledge=false;
+ assert(!paging_pager_write_protect(1,24576,0x12345000U));
+ assert(table[6]==(0x12345000U|0xd65U));
+ uint32_t retry_generation=generation;
+ acknowledge=true;
+ assert(paging_pager_write_protect(1,24576,0x12345000U));
+ assert(generation==retry_generation+1 && table[6]==(0x12345000U|0xd65U));
+ assert(!paging_pager_write_protect(1,24576,0x45678000U));
+ assert(!paging_pager_write_protect(1,24577,0x12345000U));
+ table[7]=0x12345000U|0x505U;
+ assert(!paging_pager_write_protect(1,28672,0x12345000U));
+ assert(table[7]==(0x12345000U|0x505U)); /* read-only stays read-only */
+ table[8]=0x12345000U|0x506U; /* swapped out / not present */
+ assert(!paging_pager_write_protect(1,32768,0x12345000U));
+ table[9]=0x12345000U|0x407U; /* not controlled by pager */
+ assert(!paging_pager_write_protect(1,36864,0x12345000U));
+ assert(!paging_pager_write_protect(2,24576,0x12345000U));
+ assert(!paging_pager_write_protect(1,24576,0));
  table[1]=0x12345000U|0x507U;
  acknowledge=false;
  assert(!paging_pager_replace(1,4096,0,false));
@@ -120,7 +139,7 @@ int main(void){
  assert(paging_pager_replace(1,20480,0,false) && generation==before+1);
  before=generation;
  assert(paging_pager_replace(1,20480,0,false) && generation==before+1);
- puts("PASS actual pager PTE rollback, acknowledged revocation, late-AP publication and PROT_NONE");
+ puts("PASS pager write-protect acknowledgement and retry, PTE rollback, late-AP publication and PROT_NONE");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='bk-tlb-') as d:

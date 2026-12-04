@@ -39,9 +39,10 @@
 #include "../../programs/programs.h"
 
 #include "../../sdk/include/bleskernos_admin.h"
+#include "../../sdk/include/bleskernos_display_setup.h"
 #include "../../sdk/include/bleskernos_font.h"
 
-#define BK_API_VERSION 40
+#define BK_API_VERSION 41
 
 /*
  * API publica y estable para aplicaciones. Los controladores del kernel no
@@ -221,6 +222,25 @@ bool bk_sys_memory_info(system_memory_info_t *info);
 
 /* 10 file APIs */
 int bk_file_open(const char *path, uint32_t flags);
+int bk_file_open_confined(const char *root, const char *relative, uint32_t flags);
+bool bk_file_list_dir_confined(const char *root, const char *relative,
+                               vfs_dir_entry_t *entries, uint32_t max_entries, uint32_t *count);
+bool bk_file_list_dir_page_confined(const char *root, const char *relative, uint32_t start,
+                                    vfs_dir_entry_t *entries, uint32_t capacity, uint32_t *count, bool *more);
+bool bk_file_mkdir_confined(const char *root, const char *relative);
+bool bk_file_remove_confined(const char *root, const char *relative);
+bool bk_file_rename_confined(const char *root, const char *old_relative, const char *new_relative);
+bool bk_file_finish_confined(const char *root, const char *temporary, const char *destination,
+                              int fd, bool commit);
+int bk_file_anchor_open(const char *root);
+bool bk_file_anchor_retain(int anchor);
+int bk_file_open_anchored(int anchor, const char *relative, uint32_t flags);
+bool bk_file_list_page_anchored(int anchor, const char *relative, uint32_t start,
+                                vfs_dir_entry_t *entries, uint32_t capacity, uint32_t *count, bool *more);
+bool bk_file_mkdir_anchored(int anchor, const char *relative);
+bool bk_file_remove_anchored(int anchor, const char *relative);
+bool bk_file_rename_anchored(int anchor, const char *from, const char *to);
+bool bk_file_finish_anchored(int anchor, const char *temp, const char *dest, int fd, bool commit);
 int bk_file_read(int fd, void *buffer, uint32_t size);
 int bk_file_write(int fd, const void *buffer, uint32_t size);
 int32_t bk_file_seek(int fd, int32_t offset, uint32_t origin);
@@ -290,6 +310,8 @@ bool bk_lang_set(const char *code);
 #define BK_NET_SOCKET_TCP 1U
 #define BK_NET_SOCKET_UDP 2U
 bool bk_net_get_info(bk_net_info_t *info);
+bool bk_net_get_counters(bk_net_counters_t *out);
+bool bk_net_get_secondary_dns(uint8_t address[4]);
 bool bk_net_dhcp(uint32_t timeout_ms);
 bool bk_net_ping(const uint8_t address[4], uint32_t timeout_ms,
                  uint32_t *round_trip_ms);
@@ -351,6 +373,7 @@ typedef struct {
     bool layout_refresh;
 } bk_vision_frame_t;
 bool bk_vision_frame_begin(bk_vision_frame_t *frame);
+uint32_t bk_vision_paint_generation(void);
 void bk_vision_worker_begin(void);
 void bk_vision_worker_end(void);
 void bk_vision_frame_end(void);
@@ -421,6 +444,8 @@ bool bk_gui_window_set_gpu_viewport(gui_window_t *window,
                                     gui_rect_t screen_rect);
 void bk_gui_window_clear_gpu_viewport(gui_window_t *window);
 bool bk_gui_gpu_viewport_supported(void);
+bool bk_gui_window_set_video_viewport(gui_window_t *window,uint32_t source,
+                                     uint16_t width,uint16_t height,gui_rect_t screen_rect);
 void bk_gui_window_set_text_context(
     gui_window_t *window, gui_rect_t bounds, bool has_selection,
     bool editable, gui_menu_callback_t callback, void *context);
@@ -594,6 +619,8 @@ bool bk_system_sound_event_play(bk_system_sound_event_t event);
 void bk_system_sound_resize_begin(void);
 void bk_system_sound_resize_end(void);
 bool bk_time_datetime(rtc_datetime_t *datetime);
+bool bk_time_can_set_datetime(void);
+bool bk_time_set_datetime(const rtc_datetime_t *datetime);
 uint32_t bk_proc_count(void);
 const task_t *bk_proc_get(uint32_t index);
 bool bk_proc_info(uint32_t index, bk_proc_info_t *info);
@@ -614,6 +641,7 @@ void bk_perf_set_enabled(bool enabled);
 void bk_perf_reset(void);
 bool bk_perf_snapshot(bk_perf_snapshot_t *snapshot, bool reset_interval);
 int bk_perf_benchmark(bk_perf_benchmark_t *result);
+int bk_perf_benchmark_detailed(bk_perf_benchmark_detail_t *result, uint32_t size);
 bool bk_proc_exit_requested(void);
 
 /* Consultas de hardware por copia. Las variantes *_at heredadas devuelven

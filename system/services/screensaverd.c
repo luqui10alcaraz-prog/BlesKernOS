@@ -157,8 +157,11 @@ static bool screensaver_launch(gui_desktop_t *desktop) {
     if (!desktop) desktop = g_screensaver_desktop;
     if (!desktop) return false;
 
-    /* Los protectores son componentes externos en /SYSTEM/SCREENS. */
-    return program_execute_path(desktop, g_screensaver_path);
+    /* Preview arrives through the GUI API. Load in a worker which owns no
+     * frame/GUI locks: a multi-megabyte SCV on USB 1.1 must not freeze Vision
+     * for its entire read/decompression/relocation. The async launcher copies
+     * this path and reports a load failure through the existing GUI alert. */
+    return program_execute_path_async(desktop, g_screensaver_path);
 }
 
 bool screensaver_preview(gui_desktop_t *desktop) {

@@ -16,14 +16,17 @@ typedef struct {int32_t x,y,w,h;} rect;
 static int device=-1;
 static pthread_once_t once=PTHREAD_ONCE_INIT;
 static int profile;
-static uint64_t io_ns[15];static unsigned io_calls[15];
+static uint64_t io_ns[BLES_3D_DRAW_DUAL+1];static unsigned io_calls[BLES_3D_DRAW_DUAL+1];
 static uint64_t clock_ns(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000000U+t.tv_nsec;}
 static void open_device(void){device=open("/dev/blesgfx",O_RDWR|O_CLOEXEC);profile=getenv("BKG_MESA35_TRACE")!=NULL;}
 static int call(bles_gfx_3d_t *a){pthread_once(&once,open_device);unsigned op=a->op;
     uint64_t start=profile?clock_ns():0;
     int result=device>=0?ioctl(device,BLES_GFX_3D,a):-1;
-    if(profile && op<15){io_ns[op]+=clock_ns()-start;io_calls[op]++;}return result;}
-uint32_t gfx3d_capabilities(void){bles_gfx_3d_t a={BLES_3D_CAPS,{0}};return call(&a)==0?a.p[0]:0;}
+    if(profile && op<=BLES_3D_DRAW_DUAL){io_ns[op]+=clock_ns()-start;io_calls[op]++;}return result;}
+/* Older kernels leave CAPS p[1] zero; keep their single-texture path. */
+uint32_t gfx3d_capabilities(void){bles_gfx_3d_t a={BLES_3D_CAPS,{0}};
+    if(call(&a)<0)return 0;
+    return (a.p[1]&BLES_3D_TRANSPORT_DUAL)?a.p[0]:(a.p[0]&~((1U<<25)|(1U<<26)));}
 boolean gfx3d_available(void){return gfx3d_capabilities()!=0;}
 const char *gfx3d_driver_name(void){return "BlesKernOS GFX3D";}
 void bk_sys_log(const char *s){
@@ -55,6 +58,13 @@ boolean gfx3d_draw_triangles(uint32_t h,uint32_t texture,const void *v,uint32_t 
     bles_gfx_3d_t a={BLES_3D_DRAW,{h,texture,(uint32_t)(uintptr_t)v,count,flags}};
     if(call(&a)<0)return 0;if(fence)*fence=a.p[5];return 1;
 }
+boolean gfx3d_draw_triangles_dual(uint32_t h,uint32_t t0,uint32_t t1,const void *v,uint32_t count,uint32_t flags,uint32_t flags2,uint32_t *fence){
+    if(fence)*fence=0;
+    if(!h || !t0 || !t1 || h==t0 || h==t1 || !v || count<3U || count>BLES_3D_DUAL_MAX_VERTICES || count%3U)return 0;
+    bles_gfx_3d_t a={BLES_3D_DRAW_DUAL,{h,t0,t1,(uint32_t)(uintptr_t)v,count,flags,flags2,0}};
+    if(call(&a)<0)return 0;
+    if(fence)*fence=a.p[7];return 1;
+}
 boolean gfx3d_end(uint32_t h,uint32_t *fence){bles_gfx_3d_t a={BLES_3D_END,{h}};if(call(&a)<0)return 0;if(fence)*fence=a.p[1];return 1;}
 boolean gfx3d_wait_fence(uint32_t f){bles_gfx_3d_t a={BLES_3D_WAIT,{f}};return call(&a)==0;}
 
@@ -75,7 +85,7 @@ int bkmesa_native_poll(bles_gfx_event_t *event) {
     return device>=0?ioctl(device,BLES_GFX_EVENT,event):0;
 }
 void bkmesa_native_close(void) {if(device>=0){close(device);device=-1;}
-    if(profile)for(unsigned i=1;i<15;i++)if(io_calls[i])fprintf(stderr,"[MESA35:IO] op=%u calls=%u ms=%.3f\n",i,io_calls[i],io_ns[i]/1.e6);
+    if(profile)for(unsigned i=1;i<=BLES_3D_DRAW_DUAL;i++)if(io_calls[i])fprintf(stderr,"[MESA35:IO] op=%u calls=%u ms=%.3f\n",i,io_calls[i],io_ns[i]/1.e6);
 }
 
 int bkmesa_native_unpublish(void) {

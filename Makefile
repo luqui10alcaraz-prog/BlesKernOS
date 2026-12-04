@@ -28,6 +28,7 @@ LD_FLAGS   := -m elf_i386 -T kernel/arch/x86/linker.ld --gc-sections
 # funciones sin referencias. El limite fisico de 1 MiB sigue siendo estricto.
 CC_FLAGS   += -ffunction-sections -fdata-sections
 CC_FLAGS   += $(KERNEL_SIZE_OPT)
+
 INCLUDE_FLAGS := -I. -Ikernel/libc/include -Ikernel -Iprograms -Ilibs/tinygl -Ilibs/src
 
 # Archivos
@@ -146,6 +147,8 @@ KERNEL_SOURCES := \
 	kernel/api/native_memory.c \
 	kernel/api/api.c \
 	kernel/api/vision_ipc.c \
+	kernel/api/vfs_remote.c \
+	kernel/api/vfs_provider.c \
 	kernel/api/vision_resources.c \
 	kernel/ui/graphics_resources.c \
 	kernel/ui/language.c \
@@ -190,6 +193,7 @@ KERNEL_SOURCES := \
 	kernel/drivers/usb/usb_uhci.c \
 	kernel/drivers/usb/usb_ohci.c \
 	kernel/drivers/core/vfs.c \
+	kernel/drivers/core/vfs_network.c \
 	kernel/drivers/core/pci.c \
 	kernel/drivers/core/gfx.c \
 	kernel/drivers/core/gfx3d.c \
@@ -210,7 +214,7 @@ KERNEL_SOURCES := \
 	kernel/drivers/storage/fat.c \
 	kernel/drivers/storage/bfs.c \
 	kernel/drivers/storage/bfs4.c
-KERNEL_ASM_SOURCES := kernel/arch/x86/isr_stubs.asm kernel/arch/x86/api_call.asm
+KERNEL_ASM_SOURCES := kernel/arch/x86/isr_stubs.asm kernel/arch/x86/api_call.asm kernel/arch/x86/vbe_bios.asm
 
 BOOT1_BIN  := build/boot.bin
 BOOT1_CD_BIN := build/boot_cd.bin
@@ -221,7 +225,7 @@ KERNEL_ENTRY_OBJ := build/entry.o
 KERNEL_OBJS := $(patsubst %.c,build/%.o,$(KERNEL_SOURCES))
 VISION_IMAGE_COMPAT_OBJ := build/system/desktop/vision_image_compat.o
 KERNEL_OBJS += $(VISION_IMAGE_COMPAT_OBJ)
-KERNEL_ASM_OBJS := build/isr_stubs.o build/api_call.o
+KERNEL_ASM_OBJS := build/isr_stubs.o build/api_call.o build/vbe_bios.o
 KERNEL_GAS_OBJS := build/kernel/arch/x86/ap_trampoline.o
 KERNEL_ELF := build/kernel.elf
 KERNEL_BIN := build/kernel.bin
@@ -340,6 +344,7 @@ EXTRA_PROGRAMS_IMG := tests/fixtures/disk-images/programas-extra.img
 EXTRA_CODEX_OBJ := extras/Bles-Codex32-standalone/build/CODEX.O
 EXTRA_HYPERZIP_OBJ := extras/HyperZip-BlesKernOS-Standalone/build/HYPERZIP.O
 VIEWER_OBJ := build/programs/viewer.o
+GFXBENCH_OBJ := build/programs/gfxbench.o
 EXTRA_LEXINET_OBJ := extras/LexiNet/build/LEXINET.O
 EXTRA_CIV2_OBJ := extras/Civ2-BlesKernOS-Standalone/build/CIV2.O
 
@@ -368,8 +373,65 @@ endif
 # `make extra-programs-image` cuando se necesita para una prueba concreta.
 all: $(ATA_IMG) $(USB_IMG) $(VMWARE_IMG) $(VMWARE_VMX)
 
+$(GFXBENCH_OBJ): programs/gfxbench.c $(wildcard programs/glexcess/*.inc) programs/glexcess/scene06-data.h sdk/include/bleskernos_ngs3d.h kernel/include/gfx3d.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -Ilibs/Mesa-3.5/include -c $< -o $@
+
+WINE_MEMORY_AUDIT ?= 0
+WINE_PAGER_COMPACT ?= 0
+WINE_WIDE_HEAP ?= 0
+WINE_LOW_RAM_EXPERIMENT ?= 0
+ifneq ($(WINE_MEMORY_AUDIT),0)
+ifneq ($(WINE_MEMORY_AUDIT),1)
+$(error WINE_MEMORY_AUDIT debe ser 0 o 1)
+endif
+endif
+ifneq ($(WINE_PAGER_COMPACT),0)
+ifneq ($(WINE_PAGER_COMPACT),1)
+$(error WINE_PAGER_COMPACT debe ser 0 o 1)
+endif
+endif
+ifneq ($(WINE_WIDE_HEAP),0)
+ifneq ($(WINE_WIDE_HEAP),1)
+$(error WINE_WIDE_HEAP debe ser 0 o 1)
+endif
+endif
+ifneq ($(WINE_LOW_RAM_EXPERIMENT),0)
+ifneq ($(WINE_LOW_RAM_EXPERIMENT),1)
+$(error WINE_LOW_RAM_EXPERIMENT debe ser 0 o 1)
+endif
+endif
+.PHONY: wine-memory-audit-config
+build/wine-memory-audit-config.h: wine-memory-audit-config | build
+	@printf '#define BLESK_WINE_MEMORY_AUDIT %s\n#define BLESK_WINE_PAGER_COMPACT %s\n#define BLESK_WINE_WIDE_HEAP %s\n#define BLESK_WINE_LOW_RAM_EXPERIMENT %s\n' '$(WINE_MEMORY_AUDIT)' '$(WINE_PAGER_COMPACT)' '$(WINE_WIDE_HEAP)' '$(WINE_LOW_RAM_EXPERIMENT)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+build/kernel/mm/memory.o build/kernel/mm/pager.o: build/wine-memory-audit-config.h
+build/kernel/mm/memory.o build/kernel/mm/pager.o: private CC_FLAGS += -include build/wine-memory-audit-config.h
+build/kernel/exec/elf_loader.o: build/wine-memory-audit-config.h
+build/kernel/exec/elf_loader.o: private CC_FLAGS += -include build/wine-memory-audit-config.h
+build/kernel/drivers/core/vfs.o: build/wine-memory-audit-config.h
+build/kernel/drivers/core/vfs.o: private CC_FLAGS += -include build/wine-memory-audit-config.h
+build/kernel/drivers/storage/bfs4.o: build/wine-memory-audit-config.h
+build/kernel/drivers/storage/bfs4.o: private CC_FLAGS += -include build/wine-memory-audit-config.h
+build/kernel/api/syscall.o: build/wine-memory-audit-config.h
+build/kernel/api/syscall.o: private CC_FLAGS += -include build/wine-memory-audit-config.h
+build/kernel/core/compat_mode.o: build/wine-memory-audit-config.h
+build/kernel/core/compat_mode.o: private CC_FLAGS += -include build/wine-memory-audit-config.h
+
 user:
 	$(MAKE) EDITION=user all
+
+ICH4M_DMA ?= 0
+ifneq ($(filter $(ICH4M_DMA),0 1),$(ICH4M_DMA))
+$(error ICH4M_DMA debe ser 0 o 1)
+endif
+.PHONY: installer-ide-policy
+build/installer-ide-policy.h: installer-ide-policy | build
+	@printf '#define BLESK_ICH4M_DMA %s\n' '$(ICH4M_DMA)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+build/kernel/drivers/storage/ata.o: build/installer-ide-policy.h
+build/kernel/drivers/storage/ata.o: private CC_FLAGS += -include build/installer-ide-policy.h
 
 developer:
 	$(MAKE) EDITION=developer all
@@ -823,10 +885,11 @@ SCANDISK_OBJ := build/programs/scandisk.o
 WINE_OBJ := build/programs/wine.o
 WINE_DESKTOP_LAUNCHER := build/wine/wine-launch
 WINE_READY_CLIENT := build/wine/wine-ready.exe
+WINE_LINK_CLIENT := build/wine/wine-link.exe
 WINE_TOOL_LAUNCHER := build/wine/wine-tool
-WINE_GL_LIB := ports/wine/package/wine-11.0-i386/rootfs/WINEGATE/lib/libGL.so.1
-WINE_MESA_LIB := ports/wine/package/wine-11.0-i386/rootfs/WINEGATE/lib/libbkmesa.so.1
-WINE_PACKAGE := ports/wine/package/wine-11.0-i386
+WINE_PACKAGE ?= ports/wine/package/wine-11.0-i386
+WINE_GL_LIB := $(WINE_PACKAGE)/rootfs/WINEGATE/lib/libGL.so.1
+WINE_MESA_LIB := $(WINE_PACKAGE)/rootfs/WINEGATE/lib/libbkmesa.so.1
 WINE_TINYX_BINARY := $(WINE_PACKAGE)/rootfs/WINEGATE/bin/XFBDEV
 WINE_TINYX_SOURCES := $(shell find ports/tinyx/upstream -type f 2>/dev/null)
 WINE_GALLIUM_LIB := $(WINE_PACKAGE)/rootfs/WINEGATE/lib/libbkvirgl.so.8
@@ -841,7 +904,10 @@ WINE_SKIP_GOALS := clean distclean help
 WINE_ACTIVE_GOALS := $(if $(MAKECMDGOALS),$(filter-out $(WINE_SKIP_GOALS),$(MAKECMDGOALS)),all)
 
 ifneq ($(strip $(WINE_ACTIVE_GOALS)),)
-ifeq ($(wildcard ports/wine/package/wine-11.0-i386/rootfs/opt/wine/bin/wine),)
+ifeq ($(wildcard $(WINE_PACKAGE)/rootfs/opt/wine/bin/wine),)
+ifneq ($(WINE_PACKAGE),ports/wine/package/wine-11.0-i386)
+$(error Falta Wine en WINE_PACKAGE=$(WINE_PACKAGE))
+endif
 WINE_FETCH_STATUS := $(shell $(PYTHON) ports/wine/scripts/fetch-release.py >&2; echo $$?)
 ifneq ($(WINE_FETCH_STATUS),0)
 $(error No se pudo preparar Wine. Revisá BLES_WINE_URL o el paquete local)
@@ -849,12 +915,12 @@ endif
 endif
 endif
 
-WINE_RUNTIME_FILES := $(shell find ports/wine/package/wine-11.0-i386/rootfs/opt/wine ports/wine/package/wine-11.0-i386/rootfs/WINEGATE -path '*/WINEGATE/prefix' -prune -o -type f -print 2>/dev/null)
-WINE_PREFIX_MANIFEST := ports/wine/package/wine-11.0-i386/prefix-template.json
-WINE_LICENSE_FILES := $(wildcard ports/wine/package/wine-11.0-i386/licenses/*) ports/tinyx/upstream/tinycorelinux-tinyx/COPYING
+WINE_RUNTIME_FILES := $(shell find "$(WINE_PACKAGE)/rootfs/opt/wine" "$(WINE_PACKAGE)/rootfs/WINEGATE" -path '*/WINEGATE/prefix' -prune -o -type f -print 2>/dev/null)
+WINE_PREFIX_MANIFEST := $(WINE_PACKAGE)/prefix-template.json
+WINE_LICENSE_FILES := $(wildcard $(WINE_PACKAGE)/licenses/*) ports/tinyx/upstream/tinycorelinux-tinyx/COPYING
 NETSURF_OBJ := build/programs/netsurf.o
 SETUP_OBJ := build/programs/setup.o
-SYSTEM_TOOL_NAMES := help_center find_files archive_manager disk_tools network_status clipboard_viewer performance_monitor event_viewer defrag
+SYSTEM_TOOL_NAMES := help_center find_files archive_manager disk_tools network_status network_neighborhood clipboard_viewer performance_monitor event_viewer defrag
 SYSTEM_TOOL_OBJS := $(addprefix build/programs/,$(addsuffix .o,$(SYSTEM_TOOL_NAMES)))
 NETSURF_VENDOR_SOURCES := \
 	programs/netsurf/vendor/libparserutils/src/charset/aliases.c \
@@ -998,6 +1064,39 @@ VISION_DESKTOP_RENAMES := \
 	-Ddeskmanager_get_wallpaper_mode=vision_deskmanager_get_wallpaper_mode \
 	-Ddeskmanager_refresh_layout=vision_deskmanager_refresh_layout
 PRINTSPOOL_OBJ := build/system/services/printspool.o
+LAN_SERVICE_OBJ := build/system/services/land.o
+LAN_FILES_EXPERIMENTAL_OBJ := build/system/services/lanfiles.o
+LAN_MOUNT_OBJ := build/system/services/lanmount.o
+build/system/services/lanmount_main.o: system/services/lanmount.c system/services/lanmount_backend.h sdk/include/bleskernos_vfs_provider.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -c $< -o $@
+build/system/services/lanmount_backend.o: system/services/lanmount_backend.c system/services/lanmount_backend.h sdk/include/bleskernos_vfs_provider.h sdk/include/bleskernos_lan_shares.h sdk/include/bleskernos_lan_files_client.h sdk/include/bleskernos_lan_files_ops.h sdk/include/bleskernos_lan_files_protocol.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -c $< -o $@
+$(LAN_MOUNT_OBJ): build/system/services/lanmount_main.o build/system/services/lanmount_backend.o
+	$(LD) -m elf_i386 -r --gc-sections -u bleskernos_program_main $(filter %.o,$^) -o $@
+build/system/services/lanfiles_raw.o: system/services/lanfiles.c sdk/include/bleskernos_lan_shares_store.h sdk/include/bleskernos_lan_shares.h sdk/include/bleskernos_lan_files_ops.h sdk/include/bleskernos_lan_files_protocol.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -Ilibs/bearssl/inc -c $< -o $@
+$(LAN_FILES_EXPERIMENTAL_OBJ): build/system/services/lanfiles_raw.o build/libs/bearssl/src/hash/sha2small.o build/libs/bearssl/src/codec/dec32be.o build/libs/bearssl/src/codec/enc32be.o
+	$(LD) -m elf_i386 -r --gc-sections -u bleskernos_program_main $(filter %.o,$^) -o $@
+build/tests/lan/guest_files_probe_raw.o: tests/lan/guest_files_probe.c sdk/include/bleskernos_lan_files_ops.h sdk/include/bleskernos_lan_files_client.h sdk/include/bleskernos_vfs_provider.h system/services/lanmount_backend.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -c $< -o $@
+build/tests/lan/guest_files_probe.o: build/tests/lan/guest_files_probe_raw.o build/system/services/lanmount_backend.o
+	$(LD) -m elf_i386 -r --gc-sections -u bleskernos_program_main $(filter %.o,$^) -o $@
+build/tests/lan/guest_remote_leak.o: tests/lan/guest_remote_leak.c sdk/include/bleskernos_api.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -c $< -o $@
+build/tests/lan/guest_anchor_attack.o: tests/lan/guest_anchor_attack.c sdk/include/bleskernos_api.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -c $< -o $@
+NETWORK_CPL_OBJ := build/system/control/network.o
+build/tests/lan/sdk_client.o: tests/lan/sdk_client_compile.c sdk/include/bleskernos_lan_client.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -c $< -o $@
+build/tests/lan/guest_combined.o: build/tests/lan/guest_probe.o build/tests/lan/sdk_client.o
+	$(LD) -m elf_i386 -r $^ -o $@
 PRINT_TEST_RAW_OBJ := build/programs/print_test.raw.o
 PRINT_TEST_OBJ := build/programs/print_test.o
 SB16_DVR := build/system/drivers/SB16.DVR
@@ -1034,6 +1133,7 @@ SSPIPES_RAW_OBJ := build/system/screensavers/ss_pipes.raw.o
 SSBALLS_OBJ := build/system/screensavers/ss_balls.o
 SSBALLS_RAW_OBJ := build/system/screensavers/ss_balls.raw.o
 SSJELLY_OBJ := build/system/screensavers/ss_jelly.o
+SSJELLY_RAW_OBJ := build/system/screensavers/ss_jelly.raw.o
 
 USER_EXTERNAL_APP_OBJS := \
 	$(SHELL_OBJ) \
@@ -1058,6 +1158,10 @@ USER_EXTERNAL_APP_OBJS := \
 	$(SCREENSAVERD_OBJ) \
 	$(VISION_OBJ) \
 	$(PRINTSPOOL_OBJ) \
+	$(LAN_SERVICE_OBJ) \
+	$(LAN_FILES_EXPERIMENTAL_OBJ) \
+	$(LAN_MOUNT_OBJ) \
+	$(NETWORK_CPL_OBJ) \
 	$(SSLOGO_OBJ) \
 	$(SSPIPES_OBJ) \
 	$(SSBALLS_OBJ) $(SSJELLY_OBJ)
@@ -1070,6 +1174,7 @@ DEVELOPER_EXTERNAL_APP_OBJS := \
 	$(SDL_DEMO_OBJ) \
 	$(RING3PROXY_OBJ) \
 	$(GEARS_OBJ) \
+	$(GFXBENCH_OBJ) \
 	$(PRINT_TEST_OBJ)
 
 ifeq ($(EDITION),developer)
@@ -1084,11 +1189,16 @@ endif
 
 
 
-$(filter-out build/programs/network_status.o,$(SYSTEM_TOOL_OBJS)): build/programs/%.o: programs/%.c programs/system_tools_common.h sdk/include/bleskernos_api.h | build
+$(filter-out build/programs/network_status.o build/programs/network_neighborhood.o,$(SYSTEM_TOOL_OBJS)): build/programs/%.o: programs/%.c programs/system_tools_common.h sdk/include/bleskernos_api.h | build
 	@mkdir -p $(dir $@)
 	@echo "[GCC]  Compilando utilidad $*..."
 	$(CC) $(SDK_CFLAGS) -c $< -o $@
 	@echo "[OK]   Utilidad: $@"
+build/programs/network_neighborhood_raw.o: programs/network_neighborhood.c programs/system_tools_common.h sdk/include/bleskernos_api.h sdk/include/bleskernos_lan_client.h sdk/include/bleskernos_lan_files_client.h sdk/include/bleskernos_lan_shortcut.h | build
+	@mkdir -p $(dir $@)
+	$(CC) $(SDK_CFLAGS) -Ilibs/bearssl/inc -c $< -o $@
+build/programs/network_neighborhood.o: build/programs/network_neighborhood_raw.o build/libs/bearssl/src/hash/sha2small.o build/libs/bearssl/src/codec/dec32be.o build/libs/bearssl/src/codec/enc32be.o
+	$(LD) -m elf_i386 -r --gc-sections -u bleskernos_program_main $(filter %.o,$^) -o $@
 
 $(PHASE2_RAW_OBJ): tests/userland/phase2.c sdk/include/bleskernos.h | build
 	@mkdir -p $(dir $@)
@@ -1338,8 +1448,8 @@ $(ATIR128_DVR): kernel/drivers/graphics/ati_rage128_dvr.c kernel/include/driver.
 $(ATIR1283D_DVR): kernel/drivers/graphics/ati_rage128_3d_dvr.c \
 		kernel/drivers/graphics/ati_rage128_cce_ucode.h kernel/include/driver.h \
 		kernel/include/gfx.h kernel/include/gfx3d.h \
-		kernel/include/gfx3d_driver.h kernel/include/pci.h \
-		kernel/include/rage128_engine.h | build
+		kernel/include/gfx3d_driver.h kernel/include/gfx3d_quad.h kernel/include/pci.h \
+		kernel/include/rage128_engine.h kernel/include/gfx3d_quad.h | build
 	@mkdir -p $(dir $@)
 	@echo "[GCC]  Compilando ATIR1283D.DVR (CCE/PM4 fixed-function)..."
 	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) -c $< -o $@
@@ -1366,13 +1476,17 @@ $(VIRTIOGPU_DVR): kernel/drivers/graphics/virtio_gpu_dvr.c kernel/drivers/graphi
 	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) $(if $(VIRTIO_GPU_PACING_TRACE),-DVIRTIO_GPU_PACING_TRACE=1) -c $< -o $@
 
 $(INTELGMA_DVR): kernel/drivers/graphics/intel_gma9xx_dvr.c \
+		kernel/drivers/graphics/intel_i830_modes.inc \
 		kernel/drivers/graphics/intel_i830_3d.inc \
+		kernel/drivers/graphics/intel_i830_2d.inc \
+		kernel/drivers/graphics/intel_i830_overlay.inc kernel/drivers/graphics/intel_i830_overlay_coeffs.h \
+		kernel/drivers/graphics/intel_i830_cursor.inc \
 		kernel/drivers/graphics/intel_i830_regs.h kernel/drivers/graphics/intel_i830_common.h \
 		kernel/include/driver.h kernel/include/gfx.h kernel/include/gfx_driver.h \
-		kernel/include/pci.h kernel/include/vesa.h | build
+		kernel/include/pci.h kernel/include/vesa.h kernel/include/gfx3d_quad.h kernel/include/gfx3d.h | build
 	@mkdir -p $(dir $@)
 	@echo "[GCC]  Compilando INTELGMA.DVR (GMA 9xx)..."
-	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) -c $< -o $@
+	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) $(if $(INTEL_GMA_TRACE),-DINTEL_GMA_TRACE=$(INTEL_GMA_TRACE)) $(if $(INTEL_GMA_CPU_PRESENT),-DINTEL_GMA_CPU_PRESENT=$(INTEL_GMA_CPU_PRESENT)) $(if $(INTEL_GMA_HW_CURSOR),-DINTEL_GMA_HW_CURSOR=$(INTEL_GMA_HW_CURSOR)) -c $< -o $@
 
 $(THREEC90X_DVR): kernel/drivers/network/3c90x.c kernel/include/driver.h \
 		kernel/include/network.h kernel/include/pci.h | build
@@ -1421,7 +1535,7 @@ $(TLS_DVR): $(TLS_RAW_OBJ) $(BEARSSL_A) $(LIBC_A)
 $(SETUP_OBJ): programs/setup.c programs/system_tools_common.h sdk/include/bleskernos_api.h | build
 	@mkdir -p $(dir $@)
 	@echo "[GCC]  Compilando asistente grafico SETUP.BEX..."
-	$(CC) $(SDK_CFLAGS) -c $< -o $@
+	$(CC) $(SDK_CFLAGS) -Ikernel/libc/include -c $< -o $@
 	@echo "[OK]   Setup object: $@"
 
 $(CALENDAR_OBJ): programs/calendar.c | build
@@ -1455,12 +1569,28 @@ $(WINE_GL_LIB): ports/wine/graphics/glx.c ports/wine/graphics/blesmesa.h libs/Me
 .PHONY: wine-gallium
 wine-gallium: $(WINE_GL_LIB) $(WINE_GALLIUM_FILES)
 
+# Select the Wine components for a new image using an existing Full ATA image.
+WINE_PROFILE_SOURCE ?= $(ATA_IMG)
+WINE_PROFILE_OUT ?= build/wine-profiles
+WINE_PROFILE_EXTRAS ?=
+WINE_PROFILE_KERNEL_DIR ?=
+WINE_PROFILE_PACKAGE ?=
+.PHONY: wine-profile-core wine-profile-classic wine-profile-full
+wine-profile-core wine-profile-classic wine-profile-full:
+	$(PYTHON) ports/wine/scripts/classic-image-audit.py --image "$(WINE_PROFILE_SOURCE)" --output "$(WINE_PROFILE_OUT)/$@.json"
+	$(PYTHON) ports/wine/scripts/classic-stage-profile.py --base "$(WINE_PROFILE_SOURCE)" --inventory "$(WINE_PROFILE_OUT)/$@.json" --profile "$(@:wine-profile-%=%)" --out "$(WINE_PROFILE_OUT)/$@" $(foreach comp,$(WINE_PROFILE_EXTRAS),--with-component "$(comp)") $(if $(WINE_PROFILE_KERNEL_DIR),--kernel-dir "$(WINE_PROFILE_KERNEL_DIR)")
+
+.PHONY: wine-profile-built-core wine-profile-built-classic
+wine-profile-built-core wine-profile-built-classic:
+	$(if $(strip $(WINE_PROFILE_PACKAGE)),,$(error set WINE_PROFILE_PACKAGE to the directory produced by package-wine.py))
+	$(PYTHON) ports/wine/scripts/classic-stage-built-runtime.py --base "$(WINE_PROFILE_SOURCE)" --package "$(WINE_PROFILE_PACKAGE)" --profile "$(@:wine-profile-built-%=%)" --out "$(WINE_PROFILE_OUT)/$@" $(if $(WINE_PROFILE_KERNEL_DIR),--kernel-dir "$(WINE_PROFILE_KERNEL_DIR)")
+
 $(WINE_TINYX_BINARY): ports/tinyx/scripts/build-i386.sh $(WINE_TINYX_SOURCES)
 	TINYX_OUTPUT="$(abspath $@)" bash ports/tinyx/scripts/build-i386.sh
 
 # One build produces the backend, dependency closure and redistribution notices.
 $(WINE_GALLIUM_FILES) &: ports/wine/graphics/build-gallium.py ports/wine/graphics/virgl-winsys.c ports/gallium/virgl-winsys.c ports/wine/graphics/mesa-blesk-frontend.patch ports/wine/graphics/mesa-blesk-staging.patch ports/tinyx/upstream/tinycorelinux-tinyx/kdrive/fbdev/blesvirgl.h ports/tinyx/upstream/tinycorelinux-tinyx/kdrive/fbdev/blesgfx.h ports/gallium/osmesa-native.inc
-	$(PYTHON) ports/wine/graphics/build-gallium.py --package $(if $(WINE_GALLIUM_CACHE),--cache "$(WINE_GALLIUM_CACHE)",)
+	$(PYTHON) ports/wine/graphics/build-gallium.py --package --package-dir "$(WINE_PACKAGE)" $(if $(WINE_GALLIUM_CACHE),--cache "$(WINE_GALLIUM_CACHE)",)
 
 $(WINE_MESA_LIB): ports/wine/graphics/build-mesa.py ports/wine/graphics/gfx3d-linux.c $(MESA35_SOURCES) ports/tinyx/upstream/tinycorelinux-tinyx/kdrive/fbdev/blesgfx.h
 	python3 ports/wine/graphics/build-mesa.py
@@ -1471,7 +1601,11 @@ $(WINE_READY_CLIENT): ports/wine/tools/wine-ready.c
 	@mkdir -p $(dir $@)
 	i686-w64-mingw32-gcc -Os -Wall -Wextra -Werror -nostdlib -mwindows -s -Wl,--entry,_wine_ready_entry@0 $< -o $@ -luser32 -lgdi32 -lkernel32
 
-$(WINE_DESKTOP_LAUNCHER): ports/tinyx/wine-launch.c ports/tinyx/upstream/tinycorelinux-tinyx/kdrive/fbdev/blesgfx.h $(WINE_READY_CLIENT)
+$(WINE_LINK_CLIENT): ports/wine/tools/wine-link.c
+	@mkdir -p $(dir $@)
+	i686-w64-mingw32-gcc -Os -Wall -municode $< -o $@ -lole32 -lshell32 -luuid
+
+$(WINE_DESKTOP_LAUNCHER): ports/tinyx/wine-launch.c ports/tinyx/upstream/tinycorelinux-tinyx/kdrive/fbdev/blesgfx.h $(WINE_READY_CLIENT) $(WINE_LINK_CLIENT)
 	@mkdir -p $(dir $@)
 	gcc -m32 -O2 -Wall -Wextra -no-pie -Wl,--disable-new-dtags -Wl,--dynamic-linker=/WINEGATE/lib/ld-linux.so.2 -Wl,-rpath,/WINEGATE/lib $< -o $@ -L/usr/lib/i386-linux-gnu -l:libX11.so.6 -l:libXfixes.so.3
 
@@ -1590,28 +1724,37 @@ $(SSLOGO_OBJ): system/screensavers/ss_logo.c | build
 	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) -c $< -o $@
 	@echo "[OK]   SSLogo object: $@"
 
-$(SSJELLY_OBJ): system/screensavers/ss_jelly.c | build
+$(SSJELLY_RAW_OBJ): system/screensavers/ss_jelly.c system/screensavers/ss_jelly_fixed.h system/screensavers/ss_jelly_mesh.h system/screensavers/ss_mesa.h system/screensavers/ss_present.h system/screensavers/ss_scale.h system/screensavers/ss_timing.h system/screensavers/jelly_settings.h | build
 	@mkdir -p $(dir $@)
-	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) -c $< -o $@
+	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) $(SCREENSAVER_MESA_INCLUDES) -c $< -o $@
 
-$(SSPIPES_RAW_OBJ): system/screensavers/ss_pipes.c system/screensavers/ss_mesa.h system/screensavers/ss_scale.h kernel/include/api.h gui/gui.h sdk/include/bleskernos_api.h | build
+$(SSJELLY_OBJ): $(SSJELLY_RAW_OBJ) $(MESA35_A) $(SS_LOCAL_RUNTIME) tools/compact_scv.py
+	$(LD) -m elf_i386 -r $< $(MESA35_A) $(SS_LOCAL_RUNTIME) -o $@.linked
+	$(PYTHON) tools/compact_scv.py $@.linked $@ --gzip --raw-output $(SSJELLY_OBJ:.o=.raw.SCV)
+	@rm -f $@.linked
+
+$(SSPIPES_RAW_OBJ): system/screensavers/ss_pipes.c system/screensavers/ss_mesa.h system/screensavers/ss_present.h system/screensavers/ss_scale.h kernel/include/api.h gui/gui.h sdk/include/bleskernos_api.h | build
 	@mkdir -p $(dir $@)
 	@echo "[GCC]  Compilando ss_pipes..."
 	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) $(SCREENSAVER_MESA_INCLUDES) -DSS_PIPES_EXTERNAL_ENTRY -c $< -o $@
 
-$(SSPIPES_OBJ): $(SSPIPES_RAW_OBJ) $(MESA35_A) $(SS_LOCAL_RUNTIME)
+$(SSPIPES_OBJ): $(SSPIPES_RAW_OBJ) $(MESA35_A) $(SS_LOCAL_RUNTIME) tools/compact_scv.py
 	@echo "[LD]   Asociando ss_pipes con Mesa 3.5..."
-	$(LD) -m elf_i386 -r $< $(MESA35_A) $(SS_LOCAL_RUNTIME) -o $@
+	$(LD) -m elf_i386 -r $< $(MESA35_A) $(SS_LOCAL_RUNTIME) -o $@.linked
+	$(PYTHON) tools/compact_scv.py $@.linked $@ --gzip --raw-output $(SSPIPES_OBJ:.o=.raw.SCV)
+	@rm -f $@.linked
 	@echo "[OK]   SSPipes object: $@"
 
-$(SSBALLS_RAW_OBJ): system/screensavers/ss_balls.c system/screensavers/ss_mesa.h system/screensavers/ss_scale.h kernel/include/api.h gui/gui.h sdk/include/bleskernos_api.h | build
+$(SSBALLS_RAW_OBJ): system/screensavers/ss_balls.c system/screensavers/ss_mesa.h system/screensavers/ss_present.h system/screensavers/ss_scale.h kernel/include/api.h gui/gui.h sdk/include/bleskernos_api.h | build
 	@mkdir -p $(dir $@)
 	@echo "[GCC]  Compilando ss_balls..."
 	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) $(SCREENSAVER_MESA_INCLUDES) -DSS_BALLS_EXTERNAL_ENTRY -c $< -o $@
 
-$(SSBALLS_OBJ): $(SSBALLS_RAW_OBJ) $(MESA35_A) $(SS_LOCAL_RUNTIME)
+$(SSBALLS_OBJ): $(SSBALLS_RAW_OBJ) $(MESA35_A) $(SS_LOCAL_RUNTIME) tools/compact_scv.py
 	@echo "[LD]   Asociando ss_balls con Mesa 3.5..."
-	$(LD) -m elf_i386 -r $< $(MESA35_A) $(SS_LOCAL_RUNTIME) -o $@
+	$(LD) -m elf_i386 -r $< $(MESA35_A) $(SS_LOCAL_RUNTIME) -o $@.linked
+	$(PYTHON) tools/compact_scv.py $@.linked $@ --gzip --raw-output $(SSBALLS_OBJ:.o=.raw.SCV)
+	@rm -f $@.linked
 	@echo "[OK]   SSBalls object: $@"
 
 
@@ -1620,7 +1763,7 @@ $(DISK_IMG):
 $(ATA_IMG): $(DRIVER_OBJS) $(SELFHOST_STAMP) \
 	mk/selfhost.mk kernel/arch/x86/linker_selfhost.ld docs/build/self-hosting.md \
 	$(wildcard sdk/examples/selfhost/*)
-$(ATA_IMG): $(WINE_GALLIUM_FILES) tools/wine_theme_defaults.py tools/wine_app_defaults.py
+$(ATA_IMG): $(WINE_GALLIUM_FILES) tools/wine_theme_defaults.py tools/wine_app_defaults.py docs/LAN.md
 
 $(DISK_IMG): $(BOOT1_BIN) $(BOOT2_BIN) $(KERNEL_BIN) $(EXTERNAL_APP_OBJS) $(TINYGL_A) $(LIBC_A) config/desktop/Desktop.INI config/desktop/Associations.INI tools/build_fat_floppy.py $(wildcard assets/icons/*.BMP) $(wildcard assets/icons/*.bmp) $(wildcard assets/wallpapers/*) assets/gif/abount.gif
 	@echo "[IMG]  Creando imagen de disco..."
@@ -1636,9 +1779,10 @@ $(DISK_IMG): $(BOOT1_BIN) $(BOOT2_BIN) $(KERNEL_BIN) $(EXTERNAL_APP_OBJS) $(TINY
 	BLES_EDITION=$(EDITION) $(PYTHON) tools/build_fat_floppy.py $@ $(SHELL_OBJ) $(FILEBROWSER_OBJ) $(TEXTEDITOR_OBJ) $(CALCULATOR_OBJ) $(MIDAMP_OBJ) $(PROCESSMANAGER_OBJ) $(CALENDAR_OBJ) config/desktop/Desktop.INI assets/icons assets/gif/abount.gif config/desktop/Associations.INI $(FAT_RESERVED_SECTORS) $(SCREENSAVERD_OBJ) $(SSLOGO_OBJ) $(SSPIPES_OBJ) "" $(TINYGL_A) $(LIBC_A) $(CONTROL_OBJS) $(SSBALLS_OBJ)
 	@echo "[OK]   Imagen: $$(wc -c < $@) bytes"
 
+$(ATA_IMG): programs/glexcess/GLXS.PAK programs/glexcess/LICENSE
 $(ATA_IMG): $(FONT_FILES) $(BOOT1_FAT32_BIN) $(BOOT2_BIN) $(KERNEL_BIN) $(EXTERNAL_APP_OBJS) $(DRIVER_OBJS) $(EDITION_EXTRA_DEPS) $(TINYGL_A) $(MESA35_A) $(LIBC_A) $(SDK_A) $(SDK_POSIX_A) $(SDK_LINUX_A) $(SDK_SDL2_A) $(SDK_MATH_A) config/desktop/Desktop.INI config/desktop/Associations.INI tools/build_fat32_ata.py tools/wine_display_defaults.py tools/bfs4.py tools/build_fat_floppy.py tools/build_icons_pak.py tools/build_bvi_pak.py assets/graphics/GRAPHICS.PAK assets/graphics/GRAPHICS.CSV assets/graphics/KDE1SRC.TGZ third_party/kde1/README.md $(wildcard assets/icons/*.BMP) $(wildcard assets/icons/*.bmp) $(wildcard assets/icons-bvi/*.bvi) $(wildcard assets/wallpapers/*) assets/cursors/INDEX.JSON $(wildcard assets/cursors/*) assets/gif/abount.gif assets/sounds/startup.wav system/leng/ESPANOL.LNG system/leng/ENGLISH.LNG system/leng/ITALIANO.LNG $(wildcard system/printers/*.BPD) docs/platform/printing.md docs/platform/usbclass.md $(WINE_DESKTOP_LAUNCHER) $(WINE_TOOL_LAUNCHER) $(WINE_GL_LIB) $(WINE_MESA_LIB) $(WINE_RETRO_ICONS) $(WINE_RUNTIME_FILES) $(WINE_PREFIX_MANIFEST) $(WINE_LICENSE_FILES)
 	@echo "[ATA]  Creando imagen BFS4 ATA..."
-	BLES_FS=bfs4 BLES_EDITION=$(EDITION) $(PYTHON) tools/build_fat32_ata.py $@ $(SHELL_OBJ) $(FILEBROWSER_OBJ) $(TEXTEDITOR_OBJ) $(CALCULATOR_OBJ) $(MIDAMP_OBJ) $(PROCESSMANAGER_OBJ) $(CALENDAR_OBJ) config/desktop/Desktop.INI assets/icons assets/gif/abount.gif config/desktop/Associations.INI $(FAT_RESERVED_SECTORS) $(SCREENSAVERD_OBJ) $(SSLOGO_OBJ) $(SSPIPES_OBJ) "" $(BOOT1_FAT32_BIN) $(BOOT2_BIN) $(KERNEL_BIN) $(KERNEL_STAGE2_SECTORS) $(TINYGL_A) $(LIBC_A) $(CONTROL_OBJS) $(SSBALLS_OBJ) $(MESA35_A)
+	BLES_FS=bfs4 BLES_EDITION=$(EDITION) BLES_WINE_PACKAGE="$(WINE_PACKAGE)" $(PYTHON) tools/build_fat32_ata.py $@ $(SHELL_OBJ) $(FILEBROWSER_OBJ) $(TEXTEDITOR_OBJ) $(CALCULATOR_OBJ) $(MIDAMP_OBJ) $(PROCESSMANAGER_OBJ) $(CALENDAR_OBJ) config/desktop/Desktop.INI assets/icons assets/gif/abount.gif config/desktop/Associations.INI $(FAT_RESERVED_SECTORS) $(SCREENSAVERD_OBJ) $(SSLOGO_OBJ) $(SSPIPES_OBJ) "" $(BOOT1_FAT32_BIN) $(BOOT2_BIN) $(KERNEL_BIN) $(KERNEL_STAGE2_SECTORS) $(TINYGL_A) $(LIBC_A) $(CONTROL_OBJS) $(SSBALLS_OBJ) $(MESA35_A)
 	@echo "[OK]   ATA: $$(wc -c < $@) bytes"
 
 $(USB_IMG): $(ATA_IMG) $(MBR_BIN) tools/build_usb_image.py
@@ -1783,6 +1927,11 @@ ISO_IMAGE    := build/bleskernos-cd-user.iso
 ISO_ROOT     := build/cdroot-user
 ISO_BOOT_IMG := build/cdboot-user.img
 ISO_BOOT_SECTORS := 2880
+ISO_PAYLOAD_IMG ?= $(ATA_IMG)
+ISO_PRESERVE_MODES ?= 1
+ifeq ($(ISO_PRESERVE_MODES),1)
+ISO_MODE_ARGS := --mode-manifest $(ISO_ROOT)/.file-modes.json
+endif
 INSTALL_TARGET ?= build/installer-target.img
 INSTALL_TARGET_MB ?= 1536
 
@@ -1803,7 +1952,7 @@ $(ISO_BOOT_IMG): $(BOOT1_CD_BIN) $(BOOT2_BIN) $(KERNEL_BIN) | build
 	@dd if=$(KERNEL_BIN) of=$@ bs=512 seek=9 conv=notrunc status=none
 	@echo "[OK]   Boot image: $@"
 
-$(ISO_IMAGE): $(ATA_IMG) $(ISO_BOOT_IMG) $(SETUP_OBJ) $(MBR_BIN) tools/build_cd_bkl_installer.py
+$(ISO_IMAGE): $(ISO_PAYLOAD_IMG) $(ISO_BOOT_IMG) $(BOOT1_FAT32_BIN) $(SETUP_OBJ) $(MBR_BIN) tools/build_cd_bkl_installer.py tools/bfs4.py
 	@command -v mcopy >/dev/null 2>&1 || { \
 		echo "[ERROR] Falta mcopy (paquete mtools)."; \
 		echo "        sudo apt install mtools xorriso"; exit 1; }
@@ -1813,11 +1962,15 @@ $(ISO_IMAGE): $(ATA_IMG) $(ISO_BOOT_IMG) $(SETUP_OBJ) $(MBR_BIN) tools/build_cd_
 	@echo "[CD]   Preparando instalador BKL3 por componentes..."
 	@rm -rf $(ISO_ROOT)
 	@mkdir -p $(ISO_ROOT)/.full-root $(ISO_ROOT)/INSTALL
-	@$(PYTHON) tools/bfs4.py extract $(ATA_IMG) $(ISO_ROOT)/.full-root/
+	@$(PYTHON) tools/bfs4.py extract "$(ISO_PAYLOAD_IMG)" $(ISO_ROOT)/.full-root/ \
+		$(ISO_MODE_ARGS)
 	@$(PYTHON) tools/build_cd_bkl_installer.py \
 		--source-root $(ISO_ROOT)/.full-root \
 		--output $(ISO_ROOT)/INSTALL/BOOTSTRAP \
+		--package-dir $(ISO_ROOT)/INSTALL/PACKAGES \
+		$(ISO_MODE_ARGS) \
 		--setup-exe $(SETUP_OBJ)
+	@rm -f $(ISO_ROOT)/.file-modes.json
 	@rm -rf $(ISO_ROOT)/.full-root
 	@cp $(ISO_BOOT_IMG) $(ISO_ROOT)/BOOT.IMG
 	@cp $(BOOT1_FAT32_BIN) $(ISO_ROOT)/INSTALL/BOOTF32.BIN
@@ -1929,7 +2082,7 @@ extras: $(TUXRACER_OBJ)
 # Incremental offline update preserves the installed Wine prefix and user files.
 .PHONY: user-update
 user-update: $(KERNEL_BIN) $(WINE_GALLIUM_FILES) $(WINE_TINYX_BINARY)
-user-update: $(VIEWER_OBJ) $(IMAGEVIEWER_OBJ) $(FONT_FILES) $(FONT_OBJ) $(BOOT2_BIN) $(VISION_OBJ) $(FILEBROWSER_OBJ) $(TEXTEDITOR_OBJ) $(RUNBOX_OBJ) $(PAINT_OBJ) $(SSLOGO_OBJ) $(SSBALLS_OBJ) $(SSPIPES_OBJ) $(CONTROL_OBJS) $(WINE_DESKTOP_LAUNCHER) $(WINE_TOOL_LAUNCHER) $(WINE_OBJ) $(ISO9660_DVR) $(AC97_DVR) $(VIRTIOGPU_DVR) $(VMWARESVGA3D_DVR) $(WINE_GL_LIB) $(WINE_MESA_LIB)
+user-update: $(VIEWER_OBJ) $(IMAGEVIEWER_OBJ) $(FONT_FILES) $(FONT_OBJ) $(BOOT2_BIN) $(VISION_OBJ) $(FILEBROWSER_OBJ) $(TEXTEDITOR_OBJ) $(RUNBOX_OBJ) $(PAINT_OBJ) $(SSLOGO_OBJ) $(SSBALLS_OBJ) $(SSPIPES_OBJ) $(CONTROL_OBJS) $(NETWORK_CPL_OBJ) $(LAN_SERVICE_OBJ) $(LAN_FILES_EXPERIMENTAL_OBJ) $(LAN_MOUNT_OBJ) $(NETSTACK_DVR) $(WINE_DESKTOP_LAUNCHER) $(WINE_TOOL_LAUNCHER) $(WINE_OBJ) $(ISO9660_DVR) $(AC97_DVR) $(VIRTIOGPU_DVR) $(VMWARESVGA3D_DVR) $(WINE_GL_LIB) $(WINE_MESA_LIB)
 	$(PYTHON) tools/update_user_image.py --image build/bleskernos-ata-user.img
 
 .PHONY: fonts-regenerate
@@ -1942,6 +2095,12 @@ $(VIEWER_OBJ): $(VIEWER_SOURCES) programs/viewer/Makefile sdk/include/bleskernos
 	cp programs/viewer/build/VIEWER.O $@
 
 # Vision engine objects execute their raster/window/composition algorithms in CPL3.
+# These are the live desktop's hot loops, separate from HOT_GUI_OBJS in the
+# kernel. Keep the same optimization policy after the move to the service.
+VISION_HOT_OBJS := $(addprefix build/system/services/engine_,compositor.o windows.o font.o raster.o)
+$(VISION_HOT_OBJS): CC_FLAGS += -O2 -fno-align-functions -fno-align-jumps -fno-align-labels
+$(VISION_HOT_OBJS): Makefile
+
 build/system/services/engine_%.o: gui/%.c | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) $(VISION_DESKTOP_RENAMES) -DBLES_VISION_SERVICE=1 -c $< -o $@
@@ -1951,7 +2110,7 @@ build/system/services/.vision-pacing-config: FORCE
 	@cmp -s $@.tmp $@ || cp $@.tmp $@
 	@rm -f $@.tmp
 
-build/system/services/vision_engine.o: system/services/vision_engine.c system/services/vision_pacing_trace.h build/system/services/.vision-pacing-config | build
+build/system/services/vision_engine.o: system/services/vision_engine.c system/services/vision_pacing_trace.h system/services/vision_cadence.h build/system/services/.vision-pacing-config | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CC_FLAGS) $(INCLUDE_FLAGS) $(VISION_DESKTOP_RENAMES) -DBLES_VISION_SERVICE=1 $(if $(VISION_PACING_TRACE),-DVISION_PACING_TRACE=1) -c $< -o $@
 

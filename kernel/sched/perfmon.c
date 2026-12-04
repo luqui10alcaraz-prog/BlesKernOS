@@ -8,6 +8,7 @@
 #include "../include/gfx.h"
 #include "../include/block.h"
 #include "../include/vfs.h"
+#include "../include/compat_mode.h"
 #include "../../gui/gui.h"
 
 #ifndef PERFMON_DEFAULT_INTERVAL_SECONDS
@@ -45,6 +46,7 @@ typedef struct {
     uint32_t irq[16];
     uint32_t scheduler_ticks;
     uint32_t scheduler_busy_ticks;
+    uint32_t wineserver_cpu_ticks;
     uint32_t scheduler_switches;
     uint32_t scheduler_fast_quantum;
     uint32_t scheduler_preempt_blocked;
@@ -86,6 +88,16 @@ static uint32_t g_interval_seconds = PERFMON_DEFAULT_INTERVAL_SECONDS;
 static uint32_t g_last_report_tick;
 static uint64_t g_last_report_tsc;
 static perf_interval_t g_stats;
+/* Bounded, single-owner capture for the optional benchmark appendix. No I/O
+ * or PM-port reads in driver row loops. Regular interval reporting is still
+ * suppressed during benchmarks; other tasks cannot contaminate this trace. */
+static bool g_bench_trace_active;
+static uint32_t g_bench_trace_tid;
+static perf_scope_stat_t g_bench_trace_scopes[PERF_SCOPE_COUNT];
+
+static bool perfmon_bench_trace_owner(void) {
+    return g_bench_trace_active && task_current_tid() == g_bench_trace_tid;
+}
 static perf_task_baseline_t g_task_baseline[TASK_MAX];
 static uint32_t g_task_baseline_count;
 
@@ -301,7 +313,19 @@ uint32_t perfmon_interval_seconds(void) {
 }
 
 uint64_t perfmon_scope_begin(void) {
+    if (perfmon_bench_trace_owner())
+        return g_tsc_supported ? perfmon_read_tsc() : 0ULL;
     if (!g_enabled || g_reporting || !g_tsc_supported) return 0ULL;
+    return perfmon_read_tsc();
+}
+
+static bool perfmon_is_wineserver(void) {
+    const char *name = task_current_name();
+    return name && !kstrcmp(name, "wineserver");
+}
+
+uint64_t perfmon_wineserver_scope_begin(void) {
+    if (!g_enabled || g_reporting || !g_tsc_supported || !perfmon_is_wineserver()) return 0ULL;
     return perfmon_read_tsc();
 }
 
@@ -309,6 +333,15 @@ void perfmon_scope_end(perf_scope_id_t scope, uint64_t started) {
     perf_scope_stat_t *stat;
     uint64_t elapsed;
 
+    if (perfmon_bench_trace_owner()) {
+        if (!started || (uint32_t)scope >= PERF_SCOPE_COUNT) return;
+        elapsed = perfmon_read_tsc() - started;
+        stat = &g_bench_trace_scopes[scope];
+        stat->calls++;
+        stat->total_cycles += elapsed;
+        if (elapsed > stat->max_cycles) stat->max_cycles = elapsed;
+        return;
+    }
     if (!g_enabled || g_reporting || !g_tsc_supported || !started ||
         (uint32_t)scope >= PERF_SCOPE_COUNT) return;
     elapsed = perfmon_read_tsc() - started;
@@ -320,6 +353,13 @@ void perfmon_scope_end(perf_scope_id_t scope, uint64_t started) {
 
 void perfmon_scope_note(perf_scope_id_t scope, uint32_t units,
                          uint32_t polls, uint32_t timeouts) {
+    if (perfmon_bench_trace_owner()) {
+        if ((uint32_t)scope >= PERF_SCOPE_COUNT) return;
+        perf_scope_stat_t *stat = &g_bench_trace_scopes[scope];
+        stat->events++; stat->units += units;
+        stat->polls += polls; stat->timeouts += timeouts;
+        return;
+    }
     if (!g_enabled || g_reporting || (uint32_t)scope >= PERF_SCOPE_COUNT) return;
     perf_scope_stat_t *stat = &g_stats.scopes[scope];
     stat->events++;
@@ -335,7 +375,10 @@ void perfmon_irq(uint8_t irq) {
 void perfmon_scheduler_tick(bool busy) {
     if (!g_enabled || g_reporting) return;
     g_stats.scheduler_ticks++;
-    if (busy) g_stats.scheduler_busy_ticks++;
+    if (busy) {
+        g_stats.scheduler_busy_ticks++;
+        if (perfmon_is_wineserver()) g_stats.wineserver_cpu_ticks++;
+    }
 }
 
 /* Timer sampling is independent of voluntary yields. Bins cover 128 bytes;
@@ -418,6 +461,7 @@ void perfmon_block_complete(uint32_t device_type, bool write,
     if (!g_enabled || g_reporting) return;
     if (g_tsc_supported && started) elapsed = perfmon_read_tsc() - started;
     perfmon_scope_end(scope, started);
+    if (started && perfmon_is_wineserver()) perfmon_scope_end(PERF_SCOPE_WINESERVER_IO, started);
     if (device_type >= PERFMON_IO_TYPE_COUNT) device_type = 0U;
     io = &g_stats.io[device_type][write ? 1U : 0U];
     io->calls++;
@@ -581,6 +625,12 @@ bool perfmon_capture_snapshot(perfmon_snapshot_t *output,
     output->scheduler_switches = snapshot.scheduler_switches;
     output->scheduler_fast_quantum = snapshot.scheduler_fast_quantum;
     output->scheduler_preempt_blocked = snapshot.scheduler_preempt_blocked;
+    output->block_lock_us = perfmon_cycles_to_us(snapshot.scopes[PERF_SCOPE_BLOCK_LOCK].total_cycles, cycles_per_us);
+    output->wineserver_cpu_ticks = snapshot.wineserver_cpu_ticks;
+    output->wineserver_io_calls = snapshot.scopes[PERF_SCOPE_WINESERVER_IO].calls;
+    output->wineserver_io_us = perfmon_cycles_to_us(snapshot.scopes[PERF_SCOPE_WINESERVER_IO].total_cycles, cycles_per_us);
+    output->wineserver_ipc_calls = snapshot.scopes[PERF_SCOPE_WINESERVER_IPC].calls;
+    output->wineserver_ipc_us = perfmon_cycles_to_us(snapshot.scopes[PERF_SCOPE_WINESERVER_IPC].total_cycles, cycles_per_us);
 
     for (uint32_t irq = 0U; irq < PERFMON_IRQ_COUNT; irq++) {
         output->irq[irq] = snapshot.irq[irq];
@@ -796,7 +846,7 @@ void perfmon_poll(void) {
     }
     {
         static const char *names[] = {"lock", "switch_2d", "switch_3d", "start", "state", "encode", "submit", "pio", "idle", "cache", "clear", "upload", "download", "depth_up", "depth_down", "present_2d", "copy_2d", "fifo_2d", "idle_2d", "cache_2d"};
-        for (uint32_t i = PERF_SCOPE_ATI_LOCK; i < PERF_SCOPE_COUNT; i++) {
+        for (uint32_t i = PERF_SCOPE_ATI_LOCK; i <= PERF_SCOPE_ATI_CACHE_2D; i++) {
             const perf_scope_stat_t *stat = &snapshot.scopes[i];
             if (!stat->calls && !stat->events) continue;
             kprintf("[PERF:ATI] %s calls=%u events=%u total_us=%u max_us=%u units=%u polls=%u timeouts=%u\n",
@@ -952,6 +1002,8 @@ static void perfbench_add_score(uint32_t score, uint32_t weight,
 }
 
 static block_device_t *perfbench_disk(void) {
+    block_device_t *root = block_get(vfs_get_mount_name());
+    if (root && root->read && root->sector_count) return root;
     block_device_t *fallback = NULL;
     uint32_t count = block_count();
     for (uint32_t i = 0; i < count; i++) {
@@ -1427,3 +1479,5 @@ int perfmon_run_benchmark_capture(perfmon_benchmark_result_t *result) {
 int perfmon_run_benchmark(void) {
     return perfmon_run_benchmark_internal(NULL, true);
 }
+
+#include "perfbench_detail.inc"

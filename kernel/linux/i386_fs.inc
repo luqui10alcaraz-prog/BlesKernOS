@@ -49,8 +49,11 @@ static int32_t sys_linux_openat(registers_t *regs, int32_t dirfd,
     int32_t fd=linux_at_path(regs,dirfd,user_path,path);
     if (fd<0) return fd;
     if (access==3U) return -BK_EINVAL;
+    /* Only O_NOFOLLOW and O_CREAT|O_EXCL need the final component's
+     * link identity; vfs_stat and vfs_open follow it for normal opens. */
     char link_target[VFS_MAX_PATH];
-    bool is_link=vfs_readlink(path,link_target,sizeof(link_target))>=0;
+    bool needs_link_check=(flags&0x20000U) || ((flags&0xc0U)==0xc0U);
+    bool is_link=needs_link_check && vfs_readlink(path,link_target,sizeof(link_target))>=0;
     if(is_link && (flags&0xc0U)==0xc0U)return -17;
     if(is_link && (flags&0x20000U))return -40;
     if (flags & ~(3U|0x40U|0x80U|0x200U|0x800U|0x8000U|0x10000U|0x20000U|0x80000U)) return -BK_ENOSYS;

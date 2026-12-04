@@ -16,6 +16,7 @@ code = r'''
 for name in ['R128_CLOCK_CNTL_INDEX','R128_CLOCK_CNTL_DATA','R128_PLL_WR_EN',
              'R128_PPLL_CNTL','R128_PPLL_REF_DIV','R128_PPLL_DIV_3',
              'R128_VCLK_ECP_CNTL','R128_HTOTAL_CNTL','R128_PPLL_RESET',
+             'R128_PPLL_SLEEP',
              'R128_PPLL_ATOMIC_UPDATE_EN','R128_PPLL_VGA_ATOMIC_UPDATE_EN',
              'R128_PPLL_FB3_DIV_MASK','R128_PPLL_POST3_DIV_MASK',
              'R128_VCLK_SRC_SEL_MASK','R128_VCLK_SRC_SEL_CPUCLK',
@@ -38,7 +39,8 @@ static void r128_write(uint32_t reg,uint32_t value) {
  else {assert(reg==R128_CLOCK_CNTL_DATA);assert(clock_index&R128_PLL_WR_EN);pll[clock_index&63]=value;}
 }
 static bool r128_pll_commit(void){return commit_ok;}
-static void r128_spin_delay(uint32_t loops){(void)loops;}
+static bool timer_ok=true;
+static bool r128_mode_wait_ms(uint32_t ms){(void)ms;return timer_ok;}
 typedef unsigned perf_scope_id_t;
 static uint64_t perfmon_scope_begin(void){return 0;}
 static void perfmon_scope_end(perf_scope_id_t s,uint64_t t){(void)s;(void)t;}
@@ -56,11 +58,16 @@ for name in ['static uint32_t r128_pll_read(', 'static void r128_pll_write(',
 code += r'''
 int main(void) {
  g_r128.saved_ppll_active_div=260|(1U<<16);g_r128.native_pixel_khz=65000;
+ clock_index=0;timer_ok=false;pll[R128_PPLL_DIV_3]=0x12345678;
+ assert(!r128_program_pll(65000) && !clock_index && pll[R128_PPLL_DIV_3]==0x12345678);
+ timer_ok=true;
  // Firmware may scan from any of the four dividers; DIV3 can hold junk.
  for(unsigned selected=0;selected<4;selected++) {
   clock_index=selected<<8;pll[R128_PPLL_DIV_3]=0xA5F00000U;
+  pll[R128_PPLL_CNTL]=R128_PPLL_SLEEP;
   assert(r128_program_pll(121750));
   assert((clock_index&R128_PLL_DIV_SEL)==R128_PLL_DIV_SEL);
+  assert(!(pll[R128_PPLL_CNTL]&R128_PPLL_SLEEP));
   unsigned feedback=pll[R128_PPLL_DIV_3]&R128_PPLL_FB3_DIV_MASK;
   unsigned post=r128_post_divisor(pll[R128_PPLL_DIV_3]);
   assert(post*121750U>=125000U && post*121750U<=250000U);

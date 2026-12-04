@@ -1,5 +1,17 @@
 # Auditoría de aceleración gráfica — 21 de octubre de 2026
 
+Actualización Intel del 23 de noviembre de 2026:
+[implementación, evidencia y prueba TravelMate](INTEL_GEN2_2026-11-23.md).
+Segunda fase del mismo día: [copias opacas residentes, estado reutilizado,
+memoria, benchmark y revisión de estabilidad](INTEL_GEN2_PHASE2_2026-11-23.md).
+Los niveles y capacidades de la imagen normal no aumentan. El cursor físico
+es una compilación experimental separada, desactivada por defecto. El fixture
+legacy pasó al configurar realmente 800×600×8 con un Stage2 aislado: el fallo
+anterior era de configuración; se conserva su evidencia histórica.
+La fila Intel y sus notas incorporan las superficies 2D, presentación BLT y
+la corrección de destinos Mesa NPOT. Los niveles siguen condicionados a sus
+autopruebas; no hay certificación física ni mediciones nuevas de FPS Intel.
+
 Revisión del árbol de trabajo actual, incluidos los cambios locales existentes.
 El alcance son los adaptadores PCI x86 reconocidos por los drivers gráficos.
 Las puntuaciones describen funciones implementadas y sus condiciones de uso;
@@ -50,7 +62,7 @@ Ninguna ruta revisada alcanza el nivel 5 bajo estos criterios.
 | VirtIO/VirGL con Mesa 3.5/TinyGL nativo | 4* | 3 | Rasterización, texturas, Z, alpha test, mipmaps y blending; composición y scanout 3D | Transformación/luces CPU; shaders internos fijos, sin GLSL de aplicación |
 | VirtIO/VirGL con Gallium 24.3.4 en Wine | 4* | 4 | Vertex/fragment shaders, texturas, FBO y estados admitidos por capsets | El 2D corresponde al driver nativo; Wine descarga color para TinyX |
 | ATI Rage Mobility M3/LF `1002:4c46` | 3 | 2 | Fill, copias/ROP, superficies VRAM, cursor y overlay; rasterización texturada, Z16, mezcla, alpha test, mipmaps | Sin composición GPU de ventanas; Z16 experimental y validación física de la revisión pendiente |
-| Intel 852/855 `8086:3582` | 2 | 1 | XY blitter; triángulos con color interpolado, Z16 y alpha blend | 3D sólo a 32 bpp y tras autoprueba; sin texturas ni shaders; físico pendiente |
+| Intel 852/855 `8086:3582` | 3* | 2* | XY fill/copy, superficies GGTT 2D y presentación de daño por BLT; triángulos, Z16, mezcla y texturas POT | Nuevas superficies y 3D a 32 bpp; autopruebas separadas de BLT y textura; upload CPU y fallback; físico pendiente |
 | Intel 915/945: `2582`, `2592`, `2772`, `27a2`, `27ae` | 2 | 0 | XY blitter de relleno/copia | No se registra backend 3D para estos IDs |
 | Intel `2972`, `2982`, `2992`, `29a2`, `29b2`, `29c2`, `29d2`, `2a02`, `2a12` | 2 | 0 | XY blitter de relleno/copia | No se registra backend 3D; el grupo interno «generation=4» no basta para elegir un driver Mesa |
 | ATI Rage/Radeon reconocidas sólo por LEGACYFB | 0 | 0 | Scanout del framebuffer configurado por firmware | Reconocimiento PCI y aperture VBE válidos; sin motor ATI/Radeon |
@@ -62,6 +74,16 @@ Ninguna ruta revisada alcanza el nivel 5 bajo estos criterios.
 que cada ventana o widget del escritorio se dibuje con GPU. El compositor
 general sigue usando superficies pintadas por CPU; `gui_gpu_compositor_needed`
 activa la ruta adicional cuando existe un viewport GPU visible.
+
+En la fila Intel, 3/2 son niveles de implementación **condicionados** a los
+gates de dispositivo: sin el test extendido de BLT se conserva el 2D anterior;
+sin el test de textura se conserva 3D 1; sin la autoprueba 3D se usa software.
+La revisión de noviembre comprobó host/i386, compilación y empaquetado, no
+ejecución Intel física. Staging comparte 8 MiB/64 slots y se descarta antes de
+rechazar una asignación Mesa por presión de memoria.
+La regresión QEMU/TCG con VGA estándar y 64 MiB pasó arranque/escritorio y
+rasterizado (11 pintados). El fixture legacy que exige 8 bpp falló bajo el
+modo 32 bpp usado; se conserva como prueba no aplicable fallida, no como PASS.
 
 El [inventario CSV](ACCELERATION_PCI_2026-10-21.csv) enumera individualmente
 los IDs explícitos de las tablas, incluyendo la preferencia del driver ATI
@@ -82,7 +104,7 @@ transformar sus vértices y rasterizar sus triángulos son tareas distintas.
 | Clipping y preparación | TNL CPU; scissor de primitivas también recortado por backend CPU | Pipeline GPU para el dibujo admitido; preparación de comandos en CPU |
 | Quads, líneas y puntos | Conversión/expansión a triángulos en CPU | Según primitivas y capacidades del driver |
 | Cobertura e interpolación del triángulo | GPU si el estado y driver son compatibles; CPU/SWRAST en fallback | GPU del host |
-| Muestreo/filtrado de textura | GPU donde hay `TEXTURES`; Intel Gen2 vuelve a software | GPU del host |
+| Muestreo/filtrado de textura | GPU donde hay `TEXTURES`; Intel Gen2 POT MODULATE/nearest/bilineal tras autoprueba, otros estados software | GPU del host |
 | Z, alpha test y mezcla | GPU según capacidades; restricciones del backend común | GPU según formato/estado/capset |
 | Fog lineal | Factor y mezcla de color por vértice en CPU; interpolación GPU | Puede implementarse por shaders |
 | Fragment shader de aplicación | No hay GLSL; operaciones fijas del backend | GPU del host para programas admitidos |
@@ -118,8 +140,10 @@ tener un costo grande de transferencia y espera.
 Hay caché de 64 entradas de textura/imagen y lotes de hasta 3072 vértices.
 VirtIO anuncia `ORDERED_SUBMIT`; VMware y ATI no lo anuncian. El driver ATI
 drena CCE/caché por draw público y divide internamente en paquetes de 384
-vértices. Intel Gen2 sincroniza cada bloque de hasta 96 vértices y limpia Z
-con un bucle CPU: incluso un dibujo sin fallbacks conserva costos CPU/esperas.
+vértices. Intel Gen2 encadena bloques de hasta 96 vértices sin textura o 54
+texturados y sincroniza al finalizar la llamada; limpia Z16 con el blitter.
+Incluso sin fallbacks conserva TNL, subidas CPU y esperas. La corrección de
+noviembre permite los destinos Mesa NPOT; no habilita muestreo NPOT.
 
 **Documentación anterior desactualizada:** `mesa35.md` todavía enumera alpha
 test como no acelerado y describe sólo la selección manual de mip; el código

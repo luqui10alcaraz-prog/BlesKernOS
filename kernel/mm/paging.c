@@ -498,6 +498,8 @@ static uint32_t paging_entry_flags(uint32_t address, bool *large_out) {
     return pte;
 }
 
+#include "paging_cache.inc"
+
 bool paging_init(void) {
     uint32_t eax = 1U, ebx, ecx, edx;
     uint32_t cr0, cr4;
@@ -514,6 +516,8 @@ bool paging_init(void) {
         kprintf("[PAGING] CPU sin paginas de 4 MiB; paging no activado\n");
         return false;
     }
+
+    paging_cache_prepare(edx);
 
     for (uint32_t i = 0U; i < 1024U; i++)
         kernel_page_directory[i] = (i << 22U) | PAGE_PRESENT |
@@ -1232,15 +1236,22 @@ bool paging_process_copy(uint32_t parent,uint32_t child,uint32_t address,
     uint32_t lock=kspin_lock_irqsave(&g_paging_lock);
     paging_process_space_t *src=paging_find_space(parent),*dst=paging_find_space(child);
     bool ok=src && dst;
+    uint32_t failed_at=address,failed_pte=0;
+    const char *failure=ok?NULL:"space";
     for (uint32_t off=0;ok && off<length;off+=4096) {
         uint32_t pte=paging_space_entry(src,address+off);
-        if (!(pte&PAGE_PRESENT) || !(pte&(PAGE_USER|PAGE_USER_NONE))) {ok=false;break;}
+        if (!(pte&PAGE_PRESENT) || !(pte&(PAGE_USER|PAGE_USER_NONE))) {
+            failure="source-pte";failed_at=address+off;failed_pte=pte;ok=false;break;
+        }
         uint32_t *table=paging_private_table_locked(dst,(address+off)>>22U);
-        if (!table) {ok=false;break;}
+        if (!table) {failure="child-table";failed_at=address+off;failed_pte=pte;ok=false;break;}
         kmemcpy((void *)(backing+off),(void *)(pte&PAGE_FRAME_4K),4096);
         table[((address+off)>>12U)&1023U]=(backing+off)|(pte&0xfffU)|PAGE_PRIVATE_PTE;
     }
-    kspin_unlock_irqrestore(&g_paging_lock,lock);return ok;
+    kspin_unlock_irqrestore(&g_paging_lock,lock);
+    if(!ok)kprintf("[LINUX:FORKCOPY] parent=%u child=%u fail=%s addr=%x pte=%x freevm=%u\n",
+                   parent,child,failure,failed_at,failed_pte,mm_vm_frame_free_pages());
+    return ok;
 }
 
 bool paging_process_share(uint32_t parent,uint32_t child,uint32_t address,uint32_t length) {
@@ -1401,6 +1412,27 @@ bool paging_pager_adopt(uint32_t pid,uint32_t address,uint32_t length) {
     /* PAGE_PAGED is software bookkeeping; access permissions did not change. */
     kspin_unlock_irqrestore(&g_paging_lock,flags);return ok;
 }
+bool paging_pager_write_protect(uint32_t pid,uint32_t address,uint32_t expected_frame) {
+    if ((address & 4095U) || (expected_frame & 4095U) || !expected_frame) return false;
+    uint32_t flags=kspin_lock_irqsave(&g_paging_lock);
+    paging_process_space_t *space=paging_find_space(pid);
+    uint32_t *pte=NULL;
+    if(space)for(uint32_t i=0;i<space->table_count;i++)
+        if(space->pde_index[i]==(address>>22))pte=&space->table[i][(address>>12)&1023U];
+    if(!pte || (*pte&(PAGE_PAGED|PAGE_PRESENT))!=(PAGE_PAGED|PAGE_PRESENT) ||
+       (*pte&0xfffff000U)!=expected_frame ||
+       !(*pte&(PAGE_WRITABLE|PAGE_COPY_ON_WRITE))) {
+        kspin_unlock_irqrestore(&g_paging_lock,flags);return false;
+    }
+    /* Keep the frame owned by the caller on timeout. A retry must publish a
+     * new generation even if the PTE was already marked COW: an AP could
+     * still hold the previous writable translation. */
+    *pte=(*pte&~PAGE_WRITABLE)|PAGE_COPY_ON_WRITE;
+    uint32_t generation=paging_publish_change();
+    kspin_unlock_irqrestore(&g_paging_lock,flags);
+    return paging_wait_generation(generation,paging_kick_generation(pid),pid);
+}
+
 bool paging_pager_replace(uint32_t pid,uint32_t address,uint32_t frame,bool present) {
     return paging_pager_replace_cow(pid,address,frame,present,false);
 }

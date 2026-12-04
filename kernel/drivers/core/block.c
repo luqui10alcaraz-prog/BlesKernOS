@@ -19,7 +19,9 @@ static krwlock_t g_block_registry_lock = KRWLOCK_INITIALIZER;
  * task-owned mutex rather than a CPU spinlock so unrelated render/GUI work
  * continues on the other processors. */
 static void block_io_lock(void) {
+    uint64_t started = perfmon_scope_begin();
     kmutex_lock(&g_block_io_lock);
+    perfmon_scope_end(PERF_SCOPE_BLOCK_LOCK, started);
 }
 
 static void block_io_unlock(void) {

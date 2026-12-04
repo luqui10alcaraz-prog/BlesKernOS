@@ -26,7 +26,6 @@ from run_medium_ui_smoke import UI
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base', type=Path, default=ROOT/'build/bleskernos-ata-user.img')
-    p.add_argument('--accel',choices=['tcg','kvm'],default='tcg')
     p.add_argument('--baseline-source', type=Path)
     p.add_argument('--out', type=Path, default=ROOT/'tests/desktop/evidence/paint-2026-10-17')
     args = p.parse_args()
@@ -44,11 +43,7 @@ def main():
         source.write_text(args.baseline_source.read_text().replace('"../kernel/include/api.h"','"kernel/include/api.h"'))
         extra = ['-DPAINT_PROBE_BASELINE', f'-DPAINT_SOURCE_PATH="{source}"']
     subprocess.run(flags+extra+['-c',str(ROOT/'tests/userland/paint_probe.c'),'-o',str(obj)],check=True)
-    if not args.baseline_source:
-        migrated=out/'probe-lbs.o'
-        subprocess.run(['python3',str(ROOT/'tools/generate_lbs_client.py'),'--source',str(obj),'--output',str(migrated),'--destination','/SYSTEM/PROGRAMS/PAINTPROBE.BEX'],check=True)
-        obj=migrated
-    app = ROOT/'build/lbs/apps/programs/paint.o'
+    app = ROOT/'build/programs/paint.o'
     if args.baseline_source:
         app = out/'paint-before.o'
         subprocess.run(flags+['-c',str(source),'-o',str(app)],check=True)
@@ -58,7 +53,6 @@ def main():
     atexit.register(image.unlink, missing_ok=True)
     subprocess.run(['cp','--reflink=auto',str(args.base),str(image)],check=True)
     e = Editor(image)
-    for library in (ROOT/'build/system/libs/native').glob('*.LBS'):e.update('/SYSTEM/'+library.name,library.read_bytes())
     e.update('/SYSTEM/PROGRAMS/PAINTPROBE.BEX',obj.read_bytes())
     e.update('/SYSTEM/PROGRAMS/PAINT.BEX',app.read_bytes())
     e.update('/SYSTEM/USER/CONFIG/STARTUP.INI',b'4|1|1|10|0|1|30000|Paint probe|/SYSTEM/PROGRAMS/PAINTPROBE.BEX||Paint regression\n')
@@ -69,7 +63,7 @@ def main():
     sock.unlink(missing_ok=True)
     serial = out/'boot.log'
     with (out/'qemu.log').open('w') as log:
-        proc = subprocess.Popen(['qemu-system-i386','-accel',args.accel,'-m','256','-smp','2',
+        proc = subprocess.Popen(['qemu-system-i386','-accel','tcg','-m','256','-smp','2',
             '-drive',f'file={image},format=raw,if=ide','-vga','std','-display','none',
             '-serial',f'file:{serial}','-qmp',f'unix:{sock},server=on,wait=off','-no-reboot'],stderr=log)
         try:
@@ -83,7 +77,7 @@ def main():
             assert match,text[-3000:]
             failures = int(re.search(r'DONE failures=(\d+)',text)[1])
             result = {'frames':int(match[1]),'render_ms':int(match[2]),'icons_alive':int(match[3]),
-                      'probe_failures':failures,'ram_mib':256,'cpus':2,'accel':args.accel}
+                      'probe_failures':failures,'ram_mib':256,'cpus':2,'accel':'tcg'}
             print(tag,result,flush=True)
             if not args.baseline_source: assert failures == 0,text[-4000:]
             time.sleep(3)

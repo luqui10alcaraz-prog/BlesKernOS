@@ -3,7 +3,9 @@
 #include "../../include/memory.h"
 #include "../../include/task.h"
 #include "../../include/klock.h"
+#include "../../include/native_memory.h"
 
+extern uint32_t gui_vision_owner_pid(void);
 #define GFX3D_MAX_DRIVERS 4U
 
 static const gfx3d_driver_ops_t *g_drivers[GFX3D_MAX_DRIVERS];
@@ -14,7 +16,7 @@ static kmutex_t g_gfx3d_call_lock = KMUTEX_INITIALIZER;
 /* Bounded ownership records survive a graphical server crash. Entries are
  * committed while the driver call lock is held and drained by the reaper. */
 #define GFX3D_OWNED_SURFACES 256U
-static struct {gfx3d_surface_handle_t handle;uint32_t pid;}
+static struct {gfx3d_surface_handle_t handle;uint32_t pid;uint16_t width,height;gfx3d_format_t format;}
     g_owned_surfaces[GFX3D_OWNED_SURFACES];
 
 
@@ -29,6 +31,14 @@ static void gfx3d_call_unlock(void) {
     kmutex_unlock(&g_gfx3d_call_lock);
 }
 
+static void gfx3d_check_optional_caps(const gfx3d_driver_ops_t *ops,gfx3d_info_t *info) {
+    if(!GFX3D_OP_HAS(ops,draw_triangles_dual) || !ops->draw_triangles_dual)
+        info->capabilities&=~(GFX3D_CAP_DUAL_TEXTURE_MODULATE|GFX3D_CAP_DUAL_TEXTURE_MIPMAPS);
+    if(!(info->capabilities&GFX3D_CAP_DUAL_TEXTURE_MODULATE) || !(info->capabilities&GFX3D_CAP_TEXTURE_MIPMAPS))
+        info->capabilities&=~GFX3D_CAP_DUAL_TEXTURE_MIPMAPS;
+    if(!GFX3D_OP_HAS(ops,video_draw) || !ops->video_draw || !ops->video_upload)
+        info->capabilities&=~GFX3D_CAP_PACKED_VIDEO;
+}
 static bool gfx3d_try_activate(void) {
     const gfx3d_driver_ops_t *best = NULL;
     gfx3d_info_t best_info;
@@ -36,6 +46,7 @@ static bool gfx3d_try_activate(void) {
         gfx3d_info_t current;
         kmemset(&current, 0, sizeof(current));
         if (g_active->probe && g_active->probe(&current)) {
+            gfx3d_check_optional_caps(g_active,&current);
             g_info = current;
             return true;
         }
@@ -51,6 +62,7 @@ static bool gfx3d_try_activate(void) {
         if (!ops || !ops->probe || !ops->probe(&candidate)) continue;
         if (!best || ops->priority > best->priority) {
             best = ops;
+            gfx3d_check_optional_caps(ops,&candidate);
             best_info = candidate;
         }
     }
@@ -129,9 +141,13 @@ bool gfx3d_surface_create(const gfx3d_surface_desc_t *desc,
     if (handle_out) *handle_out = GFX3D_SURFACE_INVALID;
     gfx3d_call_lock();
     result = desc && handle_out && gfx3d_try_activate() &&
+             ((desc->format!=GFX3D_FORMAT_YUY2 && desc->format!=GFX3D_FORMAT_UYVY) ||
+              ((g_info.capabilities&GFX3D_CAP_PACKED_VIDEO) && desc->width && desc->height &&
+               desc->width<=2048U && desc->height<=2048U &&
+               desc->flags==(GFX3D_SURFACE_TEXTURE|GFX3D_SURFACE_DYNAMIC))) &&
              (!(desc->flags & (15U << 8U)) ||
               ((g_info.capabilities & GFX3D_CAP_TEXTURE_MIPMAPS) &&
-               g_active->descriptor_size >= sizeof(*g_active) &&
+               GFX3D_OP_HAS(g_active,surface_upload_mip) &&
                g_active->surface_upload_mip)) &&
              g_active->surface_create(desc, handle_out);
     if (result && task_current_process_id()) {
@@ -144,12 +160,92 @@ bool gfx3d_surface_create(const gfx3d_surface_desc_t *desc,
         } else {
             g_owned_surfaces[slot].handle=*handle_out;
             g_owned_surfaces[slot].pid=task_current_process_id();
+            g_owned_surfaces[slot].width=desc->width;g_owned_surfaces[slot].height=desc->height;
+            g_owned_surfaces[slot].format=desc->format;
         }
     }
     gfx3d_call_unlock();
     return result;
 }
 
+/* Caller holds GFX3D lock. Compute exactly the span touched by a packed
+ * upload from the registered visible dimensions, not the caller capacity.
+ * Bound even a deliberately excessive row stride to 8 MiB. */
+static uint32_t gfx3d_video_owned_span(uint32_t h,uint32_t pid,uint32_t pitch,uint32_t capacity) {
+    for(uint32_t i=0;i<GFX3D_OWNED_SURFACES;i++) {
+        if(g_owned_surfaces[i].handle!=h || g_owned_surfaces[i].pid!=pid ||
+           (g_owned_surfaces[i].format!=GFX3D_FORMAT_YUY2 &&
+            g_owned_surfaces[i].format!=GFX3D_FORMAT_UYVY))continue;
+        uint32_t w=g_owned_surfaces[i].width,ht=g_owned_surfaces[i].height;
+        if(!w || !ht || w>2048U || ht>2048U)return 0;
+        uint32_t sw=2U,sh=1U;
+        while(sw<w)sw*=2U;
+        while(sh<ht)sh*=2U;
+        if(pitch<sw*2U)return 0;
+        uint64_t span=(uint64_t)(sh-1U)*pitch+sw*2U;
+        return span<=capacity && span<=8U*1024U*1024U?(uint32_t)span:0U;
+    }
+    return 0;
+}
+bool gfx3d_video_upload(gfx3d_surface_handle_t handle,const void *data,uint32_t pitch,uint32_t capacity) {
+    uint64_t started=perfmon_scope_begin();
+    bool ok=false;
+    uint32_t pid=task_current_process_id(),span=0;
+    bool user=task_current_is_user();
+    void *token=NULL;
+    if(!handle || !data || !pitch || !capacity)goto done;
+    gfx3d_call_lock();
+    if(!gfx3d_try_activate() || !(g_info.capabilities&GFX3D_CAP_PACKED_VIDEO)){
+        gfx3d_call_unlock();goto done;
+    }
+    if(!user) {
+        ok=g_active->video_upload(handle,data,pitch,capacity);
+        gfx3d_call_unlock();goto done;
+    }
+    if(pid)span=gfx3d_video_owned_span(handle,pid,pitch,capacity);
+    gfx3d_call_unlock();
+    /* Fault in / pin pages without the driver mutex. On return, revalidate
+     * capability, handle owner, format and span under the same lock as draw. */
+    if(!span || !native_read_span_pin(pid,data,span,&token))goto done;
+    gfx3d_call_lock();
+    if(gfx3d_try_activate() && (g_info.capabilities&GFX3D_CAP_PACKED_VIDEO) &&
+       gfx3d_video_owned_span(handle,pid,pitch,capacity)==span)
+        ok=g_active->video_upload(handle,data,pitch,span);
+    gfx3d_call_unlock();
+    native_read_span_unpin(pid,data,span,token);
+done:
+    perfmon_scope_end(PERF_SCOPE_3D_UPLOAD,started);return ok;
+}
+bool gfx3d_video_draw(gfx3d_surface_handle_t source,gfx3d_surface_handle_t target,
+                      const gfx_rect_t *destination,const gfx_rect_t *clip,uint32_t *fence) {
+    if(fence)*fence=0;
+    gfx3d_call_lock();
+    bool ok=source && target && source!=target && destination && clip &&
+        destination->w>0 && destination->h>0 && clip->w>0 && clip->h>0 &&
+        gfx3d_try_activate() && (g_info.capabilities&GFX3D_CAP_PACKED_VIDEO) &&
+        g_active->video_draw(source,target,destination,clip,fence);
+    gfx3d_call_unlock();return ok;
+}
+bool gfx3d_video_draw_owned(gfx3d_surface_handle_t source,uint32_t owner,
+                            uint32_t width,uint32_t height,gfx3d_surface_handle_t target,
+                            const gfx_rect_t *destination,const gfx_rect_t *clip) {
+    bool ok=false;
+    gfx3d_call_lock();
+    if(task_current_process_id() && task_current_process_id()==gui_vision_owner_pid() &&
+       source && target && source!=target && owner && width && height && destination && clip &&
+       destination->w>0 && destination->h>0 && clip->w>0 && clip->h>0 &&
+       gfx3d_try_activate() && (g_info.capabilities&GFX3D_CAP_PACKED_VIDEO)) {
+        for(uint32_t i=0;i<GFX3D_OWNED_SURFACES;i++) {
+            if(g_owned_surfaces[i].handle!=source || g_owned_surfaces[i].pid!=owner ||
+               g_owned_surfaces[i].width!=width || g_owned_surfaces[i].height!=height ||
+               (g_owned_surfaces[i].format!=GFX3D_FORMAT_YUY2 &&
+                g_owned_surfaces[i].format!=GFX3D_FORMAT_UYVY))continue;
+            ok=g_active->video_draw(source,target,destination,clip,NULL);
+            break;
+        }
+    }
+    gfx3d_call_unlock();return ok;
+}
 bool gfx3d_surface_destroy(gfx3d_surface_handle_t handle) {
     bool result;
     gfx3d_call_lock();
@@ -300,7 +396,7 @@ bool gfx3d_surface_upload_mip(gfx3d_surface_handle_t handle, uint32_t level,
     gfx3d_call_lock();
     result = handle && pixels && source_pitch && gfx3d_try_activate() &&
         (g_info.capabilities & GFX3D_CAP_TEXTURE_MIPMAPS) &&
-        g_active->descriptor_size >= sizeof(*g_active) &&
+        GFX3D_OP_HAS(g_active,surface_upload_mip) &&
         g_active->surface_upload_mip &&
         g_active->surface_upload_mip(handle, level, pixels, source_pitch);
     gfx3d_call_unlock();
@@ -323,6 +419,28 @@ bool gfx3d_draw_triangles(gfx3d_surface_handle_t target,
                                       flags, fence_out);
     gfx3d_call_unlock();
     perfmon_scope_end(PERF_SCOPE_3D_DRAW, started);
+    return result;
+}
+
+bool gfx3d_draw_triangles_dual(gfx3d_surface_handle_t target,
+                               gfx3d_surface_handle_t texture0,
+                               gfx3d_surface_handle_t texture1,
+                               const gfx3d_vertex2_t *vertices,
+                               uint32_t vertex_count, uint32_t flags,
+                               uint32_t flags2, uint32_t *fence_out) {
+    uint64_t started=perfmon_scope_begin();
+    bool result;
+    if(fence_out)*fence_out=0U;
+    gfx3d_call_lock();
+    result=target && texture0 && texture1 && target!=texture0 && target!=texture1 &&
+        vertices && vertex_count>=3U && vertex_count<=65535U && !(vertex_count%3U) &&
+        gfx3d_try_activate() && (g_info.capabilities&GFX3D_CAP_DUAL_TEXTURE_MODULATE) &&
+        (!((flags|flags2)&GFX3D_DRAW_MIPMAP_NEAREST) || (g_info.capabilities&GFX3D_CAP_DUAL_TEXTURE_MIPMAPS)) &&
+        GFX3D_OP_HAS(g_active,draw_triangles_dual) && g_active->draw_triangles_dual &&
+        g_active->draw_triangles_dual(target,texture0,texture1,vertices,vertex_count,
+                                      flags,flags2,fence_out);
+    gfx3d_call_unlock();
+    perfmon_scope_end(PERF_SCOPE_3D_DRAW,started);
     return result;
 }
 
@@ -369,7 +487,7 @@ bool gfx3d_virgl(bles_virgl_t *request, void *data) {
     bool result;
     gfx3d_call_lock();
     result = request && request->abi == BLES_VIRGL_ABI && gfx3d_try_activate()
-        && g_active->descriptor_size >= sizeof(*g_active) && g_active->virgl
+        && GFX3D_OP_HAS(g_active,virgl) && g_active->virgl
         && g_active->virgl(request, data);
     gfx3d_call_unlock();
     return result;

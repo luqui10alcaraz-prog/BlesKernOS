@@ -1,7 +1,7 @@
 #include "control_common.h"
 #include "kernel/include/api.h"
 
-#define CONTROL_ITEM_COUNT 11
+#define CONTROL_ITEM_COUNT 12
 #define CONTROL_PAGE_ITEMS 12
 #define CONTROL_CATEGORY_COUNT 4
 #define CONTROL_COLS       4
@@ -49,6 +49,8 @@ static const control_item_t g_control_items[CONTROL_ITEM_COUNT] = {
     {"@H619D37EF", "@H0333C1AB", "/SYSTEM/CONTROL/DEVMGR.CPL",
      "/ICONS/DEVICES.BMP", 0},
     {"@HAF34335C", "@HC0C280C1", "/SYSTEM/CONTROL/INTERNET.CPL",
+     "/ICONS/INTERNET.BMP", 2},
+    {"Red", "Configuracion y estado de la red local", "/SYSTEM/CONTROL/NETWORK.CPL",
      "/ICONS/INTERNET.BMP", 2},
     {"@H8385EA8D", "@HA4F0F315", "/SYSTEM/CONTROL/MODEM.CPL",
      "/ICONS/MODEM.BMP", 2},

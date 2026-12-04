@@ -1,6 +1,8 @@
 #include "../../include/rgb565.h"
 #include "../../include/gfx.h"
 #include "../../include/gfx_driver.h"
+#include "../../include/task.h"
+#include "../../include/kernel_domains.h"
 
 #ifdef BLES_ARCH_ARM32_RPI3
 /* Architecture hook used only for the native linear framebuffer path.
@@ -30,6 +32,11 @@ static bool g_boot_raw_lfb;
 #endif
 static uint32_t g_last_fence;
 static uint32_t g_driver_generation = 1U;
+/* Guarded by KDOMAIN_GFX, including driver calls and reaper cleanup. Using
+ * the existing domain also permits abandoned ownership to be recovered when
+ * a process dies inside a driver wait; a private mutex would survive it. */
+static uint32_t g_overlay_owner_pid;
+static uint32_t g_overlay_owner_generation;
 
 typedef struct {
     uint32_t hw_fill;
@@ -48,6 +55,8 @@ static void gfx_perf_reset(void) {
 }
 
 static void gfx_advance_driver_generation(void) {
+    g_overlay_owner_pid = 0U;
+    g_overlay_owner_generation = 0U;
     g_driver_generation++;
     if (!g_driver_generation) g_driver_generation = 1U;
 }
@@ -484,7 +493,7 @@ bool gfx_list_all_display_modes(gfx_display_mode_t *modes, uint32_t max_modes,
 #endif
 }
 
-bool gfx_set_display_mode(uint16_t width, uint16_t height, uint8_t bpp) {
+static bool gfx_set_display_mode_locked(uint16_t width, uint16_t height, uint8_t bpp) {
     gfx_info_t old_info;
     bool ok = false;
 
@@ -504,6 +513,7 @@ bool gfx_set_display_mode(uint16_t width, uint16_t height, uint8_t bpp) {
      * generacion del modo anterior. gui_change_resolution() ya apaga su
      * compositor antes de entrar aqui; el core invalida ademas los recursos
      * 3D y publica una nueva generacion tras un modeset exitoso. */
+    (void)gfx_overlay_stop();
     gfx3d_reset();
     g_last_fence = 0U;
     if (g_active_driver) {
@@ -530,6 +540,14 @@ bool gfx_set_display_mode(uint16_t width, uint16_t height, uint8_t bpp) {
             (uint32_t)g_gfx.height, (uint32_t)g_gfx.bpp,
             (uint32_t)g_gfx.pitch, g_driver_generation);
     return true;
+}
+
+bool gfx_set_display_mode(uint16_t width, uint16_t height, uint8_t bpp) {
+    bool result;
+    kernel_domains_enter(KDOMAIN_GFX);
+    result = gfx_set_display_mode_locked(width, height, bpp);
+    kernel_domains_exit(KDOMAIN_GFX);
+    return result;
 }
 
 bool gfx_enable_page_flip(void) {
@@ -827,14 +845,42 @@ bool gfx_overlay_put(const void *pixels, uint32_t source_pitch,
                      uint16_t source_width, uint16_t source_height,
                      gfx_overlay_format_t format,
                      int dst_x, int dst_y, int dst_w, int dst_h) {
-    return gfx_overlay_supported() && pixels &&
-           g_active_driver->overlay_put(&g_gfx, pixels, source_pitch,
-                                        source_width, source_height, format,
-                                        dst_x, dst_y, dst_w, dst_h);
+    bool ok;
+    kernel_domains_enter(KDOMAIN_GFX);
+    ok = gfx_overlay_supported() && pixels &&
+        g_active_driver->overlay_put(&g_gfx, pixels, source_pitch,
+                                     source_width, source_height, format,
+                                     dst_x, dst_y, dst_w, dst_h);
+    if (ok) {
+        g_overlay_owner_pid = task_current_process_id();
+        g_overlay_owner_generation = g_driver_generation;
+    }
+    kernel_domains_exit(KDOMAIN_GFX);
+    return ok;
 }
 
 bool gfx_overlay_stop(void) {
-    return gfx_overlay_supported() && g_active_driver->overlay_stop();
+    bool ok;
+    kernel_domains_enter(KDOMAIN_GFX);
+    ok = gfx_overlay_supported() && g_active_driver->overlay_stop();
+    if (ok) {
+        g_overlay_owner_pid = 0U;
+        g_overlay_owner_generation = 0U;
+    }
+    kernel_domains_exit(KDOMAIN_GFX);
+    return ok;
+}
+
+void gfx_overlay_process_cleanup(uint32_t pid) {
+    if (!pid) return;
+    kernel_domains_enter(KDOMAIN_GFX);
+    /* Test and stop are one transaction. An old process's delayed reaping
+     * must not disable a plane successfully replaced by another process. */
+    if (g_overlay_owner_pid == pid &&
+        g_overlay_owner_generation == g_driver_generation) {
+        (void)gfx_overlay_stop();
+    }
+    kernel_domains_exit(KDOMAIN_GFX);
 }
 
 void gfx_set_palette_color(uint8_t index, uint8_t r, uint8_t g, uint8_t b) {

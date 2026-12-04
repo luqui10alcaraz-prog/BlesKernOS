@@ -1,4 +1,4 @@
-# ATIR128 enhanced integration for BlesKernOS 0.8.
+# ATIR128 enhanced integration for BlesKernOS 0.10.
 #
 # Keep the main Makefile untouched: several driver patches extend DRIVER_OBJS,
 # so editing that long line is fragile. GNU make loads GNUmakefile first; this

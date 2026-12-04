@@ -1073,6 +1073,10 @@ static void print_ipv4(const uint8_t address[4]) {
 
 static int cmd_net(int argc, char **argv) {
     net_info_t info;
+    if (argc >= 2 && kstrcmp(argv[1], "diag") == 0) {
+        if (!netdev_diagnostic()) { kprintf("Diagnostico del controlador no disponible.\n"); return 1; }
+        return 0;
+    }
     if (argc < 2 || kstrcmp(argv[1], "info") == 0) {
         network_get_info(&info);
         kprintf("Red: dispositivo=%s enlace=%s configurada=%s\n",

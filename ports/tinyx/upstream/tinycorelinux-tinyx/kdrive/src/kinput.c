@@ -1614,11 +1614,18 @@ static void KdCrossScreen(ScreenPtr pScreen, Bool entering)
 
 static int KdCurScreen;		/* current event screen */
 
+#ifdef BLESK
+extern void BlesWarpPointer(int x, int y);
+#endif
+
 static void KdWarpCursor(ScreenPtr pScreen, int x, int y)
 {
 	KdBlockSigio();
 	KdCurScreen = pScreen->myNum;
 	miPointerWarpCursor(pScreen, x, y);
+#ifdef BLESK
+	BlesWarpPointer(x, y);
+#endif
 	KdUnblockSigio();
 }
 

@@ -13,7 +13,8 @@
     "patches/0005-winex11-no-xinput2-clip-loop.patch",
     "patches/0006-mountmgr-identify-optical-directory-maps.patch",
     "patches/0007-winex11-local-front-pixmap.patch",
-    "patches/0009-winex11-explicit-offscreen-present.patch"
+    "patches/0009-winex11-explicit-offscreen-present.patch",
+    "patches/0014-classic-wined3d-guard-fbo-probe.patch"
   ],
   "configure_args": [
     "--prefix=/opt/wine",

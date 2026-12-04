@@ -15,6 +15,7 @@
 #include "../include/ata.h"
 #include "../include/ahci.h"
 #include "../include/vfs.h"
+#include "../include/bfs4.h"
 #include "../include/iso9660.h"
 #include "../include/pci.h"
 #include "../include/gfx.h"
@@ -396,6 +397,7 @@ void kernel_main(void) {
         task_yield();
     }
 
+    bfs4_cache_defer_boot();
     if (!vfs_mount_default()) {
         /* Live CD: el kernel trae un lector ISO9660 minimo integrado para
            romper el ciclo driver-en-CD / CD-sin-driver. El resto de drivers
@@ -406,6 +408,7 @@ void kernel_main(void) {
             kprintf("[BOOT] Live CD montado como raiz de solo lectura.\n");
         } else {
             /* Conservar el framebuffer que ya activo Stage 2. */
+            bfs4_cache_complete_boot(true);
             bootsplash_show("RECOVERY SHELL", 100);
             bootsplash_disable();
             recovery_console_enter();
@@ -417,10 +420,13 @@ void kernel_main(void) {
 
     swap_init_file();
 
-    if (recovery_f8)
+    if (recovery_f8) {
+        bfs4_cache_complete_boot(true);
         kernel_recovery_shell("F8: inicio seguro; Vision y autostart omitidos");
+    }
 
     if (bkl_setup_pending()) {
+        bfs4_cache_complete_boot(false);
         bootsplash_disable();
         vga_init();
         kprintf("[BKL] Instalacion pendiente detectada; extrayendo paquete.\n");
@@ -433,12 +439,14 @@ void kernel_main(void) {
 
     vfs_dir_entry_t recovery;
     if(vfs_stat("/SYSTEM/USER/CONFIG/RECOVERY.NEXT",&recovery)) {
+        bfs4_cache_complete_boot(true);
         vfs_remove("/SYSTEM/USER/CONFIG/RECOVERY.NEXT");
         bootsplash_disable();
         recovery_console_enter();
         kprintf("[RECOVERY] consola solicitada. Use help, bootlog y reboot.\n");
         shell_run();
     }
+    bfs4_cache_complete_boot(false);
     graphical_setup_boot = setup_boot_requested();
     if (graphical_setup_boot)
         kprintf("[SETUP] START.INI solicita el asistente de primer arranque.\n");
@@ -504,6 +512,18 @@ void kernel_main(void) {
     /* GRAPHICS.PAK se leía por primera vez mientras PrintSpool todavía
        terminaba su arranque Ring 3. Precargar aquí hace determinista el
        paquete y su caché antes de permitir I/O concurrente de servicios. */
+    if (!graphical_setup_boot && mm_total_bytes() >= 25U * 1024U * 1024U) {
+        void *raw = NULL;
+        uint32_t size = 0, w, h, bpp;
+        if (vfs_read_all(BK_BOOT_DISPLAY_PATH, &raw, &size) && raw) {
+            if (size <= 40 && sscanf(raw, "mode=%u,%u,%u", &w, &h, &bpp) == 3 &&
+                w >= 640 && w <= 1280 && h >= 480 && h <= 1024 &&
+                (bpp == 8 || bpp == 15 || bpp == 16 || bpp == 24 || bpp == 32))
+                kprintf("[SETUP:GFX] mode=%ux%ux%u result=%u\n", w, h, bpp,
+                        gfx_set_display_mode((uint16_t)w, (uint16_t)h, (uint8_t)bpp));
+            kfree(raw);
+        }
+    }
     if (compat_mode_allow_icon_images())
         (void)bk_graphics_preload_boot_icons();
     gui_alert_resources_init();
@@ -574,10 +594,19 @@ void kernel_main(void) {
 
     /* El boot task ya no ejecuta el compositor: Vision posee el GUI loop. */
     uint32_t ram_report_at = pit_get_ticks();
+    uint32_t last_reap_at = ram_report_at;
+    const uint32_t reap_interval = pit_get_frequency_hz() / 10U + 1U;
     bool ram_reported = false;
     for (;;) {
-        if (!ram_reported && pit_get_ticks() - ram_report_at >=
-                5U * pit_get_frequency_hz()) {
+        uint32_t now = pit_get_ticks();
+        /* Orphaned Wine helpers otherwise keep their address spaces until
+         * another task is created. Run the bounded reaper in task context
+         * so cleanup also progresses while the desktop is idle. */
+        if (now - last_reap_at >= reap_interval) {
+            last_reap_at = now;
+            task_reap_deferred();
+        }
+        if (!ram_reported && now - ram_report_at >= 5U * pit_get_frequency_hz()) {
             kernel_report_ram("IDLE");
             ram_reported = true;
         }

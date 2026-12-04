@@ -155,12 +155,25 @@ bool gui_font_get_glyph8(uint8_t c, uint8_t rows[8]) {
 
 void gui_font_draw_char(gui_surface_t *surface, int x, int y, char c, uint32_t fg, uint32_t bg, bool fill_bg) {
     const uint8_t *glyph = glyph_for((unsigned char)c);
-
-    for (int row = 0; row < 8; row++) {
-        for (int col = 0; col < 8; col++) {
+    gui_rect_t visible;
+    if (!surface || !surface->pixels) return;
+    /* Clip once per glyph, including compact surfaces with a screen-space
+     * origin. The inner loop writes only caller-owned, visible pixels. */
+    gui_rect_t storage = {surface->origin_x, surface->origin_y,
+        surface->storage_width ? surface->storage_width : surface->width,
+        surface->storage_height ? surface->storage_height : surface->height};
+    if (!gui_rect_intersect(storage, surface->clip, &visible) ||
+        !gui_rect_intersect(visible, (gui_rect_t){x, y, 8, 8}, &visible)) return;
+    int col_start = visible.x - x;
+    int col_end = col_start + visible.w;
+    for (int row = visible.y - y; row < visible.y - y + visible.h; row++) {
+        uint32_t *dst = surface->pixels +
+            (uint32_t)(y + row - surface->origin_y) * surface->pitch +
+            (uint32_t)(visible.x - surface->origin_x);
+        for (int col = col_start; col < col_end; col++, dst++) {
             bool on = (glyph[row] & (0x80 >> col)) != 0;
-            if (on) gui_gfx_putpixel(surface, x + col, y + row, fg);
-            else if (fill_bg) gui_gfx_putpixel(surface, x + col, y + row, bg);
+            if (on) *dst = fg;
+            else if (fill_bg) *dst = bg;
         }
     }
 }
@@ -197,20 +210,38 @@ void gui_font_draw_string_scaled_clipped(gui_surface_t *surface, int x, int y,
                                          const char *text, uint32_t fg,
                                          int scale, gui_rect_t clip) {
     char translated[384];
+    gui_surface_t clipped;
+    if (!surface || !surface->pixels) return;
     if (scale < 1) scale = 1;
+    /* Widgets use this path even at scale 1. Intersect the two clips once,
+     * then reuse the clipped glyph writer instead of putpixel per lit bit.
+     * A local surface preserves the caller's clip across nested painters. */
+    clipped = *surface;
+    if (!gui_rect_intersect(surface->clip, clip, &clipped.clip)) return;
+    /* Text above/below or entirely to the right of damage needs neither a
+     * translation lookup nor glyph work. Keep left-clipped text on the normal
+     * path, since translation may change its width. */
+    if (y >= clipped.clip.y + clipped.clip.h || y + 8*scale <= clipped.clip.y ||
+        x >= clipped.clip.x + clipped.clip.w) return;
     text = language_expand(text, translated, sizeof(translated));
     while (text && *text) {
-        const uint8_t *glyph = glyph_for((unsigned char)*text++);
-        for (int row = 0; row < 8; row++) {
-            for (int col = 0; col < 8; col++) {
-                if (!(glyph[row] & (0x80 >> col))) continue;
-                for (int sy = 0; sy < scale; sy++)
-                    for (int sx = 0; sx < scale; sx++) {
-                        int px = x + col * scale + sx;
-                        int py = y + row * scale + sy;
-                        if (gui_rect_contains(clip, px, py))
-                            gui_gfx_putpixel(surface, px, py, fg);
-                    }
+        unsigned char c = (unsigned char)*text++;
+        if (scale == 1) {
+            gui_font_draw_char(&clipped, x, y, (char)c, fg, 0U, false);
+        } else {
+            const uint8_t *glyph = glyph_for(c);
+            /* Adjacent lit source pixels have the same opaque color. Each
+             * run becomes a clipped rectangle, including all scaled rows. */
+            for (int row = 0; row < 8; row++) {
+                int col = 0;
+                while (col < 8) {
+                    if (!(glyph[row] & (0x80U >> col))) { col++; continue; }
+                    int first = col++;
+                    while (col < 8 && (glyph[row] & (0x80U >> col))) col++;
+                    gui_gfx_fill_rect(&clipped,
+                        (gui_rect_t){x + first * scale, y + row * scale,
+                                     (col - first) * scale, scale}, fg);
+                }
             }
         }
         x += GUI_FONT_ADVANCE * scale;

@@ -6,6 +6,12 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 source = (root / 'kernel/core/kernel.c').read_text()
+if 'static bool kernel_prepare_wine(void)' not in source:
+    # Production now starts Wine on demand; retain this barrier test for old
+    # trees and exercise the actual current policy in the maintained test.
+    import runpy
+    runpy.run_path(str(root / 'tests/kernel/test_wine_classic_policy.py'), run_name='__main__')
+    raise SystemExit(0)
 body = source[source.index('static bool kernel_prepare_wine(void)'):source.index('void kernel_main(void)')]
 policy = (root/'kernel/include/wine_policy.h').read_text()
 policy = policy[policy.index('static inline bool'):policy.index('\n#endif')]

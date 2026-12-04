@@ -59,6 +59,12 @@
     "destination": "/SYSTEM/PROGRAMS/IMAGEVIEWER.BEX",
     "kind": "gui"
   },
+  "build/programs/gfxbench.o": {
+    "input": "build/programs/gfxbench.o",
+    "output": "build/lbs/apps/programs/gfxbench.o",
+    "destination": "/SYSTEM/PROGRAMS/GFXBENCH.BEX",
+    "kind": "gui"
+  },
   "build/programs/viewer.o": {
     "input": "build/programs/viewer.o",
     "output": "build/lbs/apps/programs/viewer.o",

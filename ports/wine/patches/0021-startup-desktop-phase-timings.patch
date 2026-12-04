@@ -1,0 +1,404 @@
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -597,6 +597,8 @@
+  *
+  * Start a new wine server.
+  */
++static LONGLONG server_exec_ms;
++
+ void start_server( BOOL debug )
+ {
+     static BOOL started;  /* we only try once */
+@@ -607,11 +609,19 @@
+     {
+         int status;
+         pid_t pid;
++        LARGE_INTEGER start, end;
++        BOOL trace_startup = TRACE_ON(wine_startup);
+ 
+         argv[1] = debug ? debug_flag : NULL;
+         argv[2] = NULL;
++        if (trace_startup) NtQueryPerformanceCounter( &start, NULL );
+         if (exec_wineserver( &pid, argv )) fatal_error( "could not exec wineserver\n" );
+         waitpid( pid, &status, 0 );
++        if (trace_startup)
++        {
++            NtQueryPerformanceCounter( &end, NULL );
++            server_exec_ms = (end.QuadPart - start.QuadPart) / 10000;
++        }
+         status = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+         if (status == 2) return;  /* server lock held by someone else, will retry later */
+         if (status) exit(status);  /* server failed */
+@@ -1921,6 +1931,9 @@
+     if (trace_startup)
+     {
+         NtQueryPerformanceCounter( &connect_end, NULL );
++        if (server_exec_ms)
++            TRACE_(wine_startup)( "phase wineserver exec and ready took %lld ms\n",
++                                 (long long)server_exec_ms );
+         TRACE_(wine_startup)( "loader server connection and shared data took %lld ms for %s\n",
+                              (long long)((connect_end.QuadPart - connect_start.QuadPart) / 10000),
+                              debugstr_a( main_argc > 1 ? main_argv[1] : NULL ));
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1608,6 +1608,7 @@
+         NtClose( handles[0] );
+         return;
+     }
++    TRACE_(wine_startup)( "phase WineBoot child created\n" );
+     NtResumeThread( thread, NULL );
+     NtClose( thread );
+     handles[count++] = process;
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -39,6 +39,7 @@
+ #include "ddk/wdm.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(module);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ WINE_DECLARE_DEBUG_CHANNEL(snoop);
+ WINE_DECLARE_DEBUG_CHANNEL(loaddll);
+@@ -4427,6 +4428,7 @@
+         PEB *peb = NtCurrentTeb()->Peb;
+         unsigned int i;
+ 
++        TRACE_(wine_startup)( "phase PE init begin %s\n", debugstr_us( &peb->ProcessParameters->ImagePathName ));
+         peb->LdrData            = &ldr;
+         peb->FastPebLock        = &peb_lock;
+         peb->TlsBitmap          = &tls_bitmap;
+@@ -4465,6 +4467,7 @@
+         update_load_config( wm->ldr.DllBase );
+ #endif
+ 
++        TRACE_(wine_startup)( "phase PE kernel32 begin\n" );
+         if ((status = load_dll( NULL, L"kernel32.dll", 0, &kernel32, FALSE )) != STATUS_SUCCESS)
+         {
+             MESSAGE( "wine: could not load kernel32.dll, status %lx\n", status );
+@@ -4474,11 +4477,13 @@
+         pBaseThreadInitThunk = RtlFindExportedRoutineByName( kernel32->ldr.DllBase, "BaseThreadInitThunk" );
+         LdrGetProcedureAddress( kernel32->ldr.DllBase, &ctrl_routine, 0, (void **)&pCtrlRoutine );
+ 
++        TRACE_(wine_startup)( "phase PE activation context and locale begin\n" );
+         actctx_init();
+         locale_init();
+         if (needs_elevation())
+             elevate_token();
+         get_env_var( L"WINESYSTEMDLLPATH", 0, &system_dll_path );
++        TRACE_(wine_startup)( "phase PE imports begin\n" );
+         if (wm->ldr.Flags & LDR_COR_ILONLY)
+             status = fixup_imports_ilonly( wm, NULL, entry );
+         else
+@@ -4491,6 +4496,7 @@
+             NtTerminateProcess( GetCurrentProcess(), status );
+         }
+         imports_fixup_done = TRUE;
++        TRACE_(wine_startup)( "phase PE imports ready\n" );
+     }
+     else
+     {
+@@ -4525,6 +4531,7 @@
+         if (wm->ldr.ActivationContext)
+             RtlActivateActivationContext( 0, wm->ldr.ActivationContext, &cookie );
+ 
++        TRACE_(wine_startup)( "phase PE DLL attach begin\n" );
+         if ((status = process_attach( node_ntdll, context ))
+              || (status = process_attach( node_kernel32, context )))
+         {
+@@ -4533,6 +4540,7 @@
+             NtTerminateProcess( GetCurrentProcess(), status );
+         }
+ 
++        TRACE_(wine_startup)( "phase PE system DLL attach ready\n" );
+         if ((status = walk_node_dependencies( wm->ldr.DdagNode, context, process_attach )))
+         {
+             if (last_failed_modref)
+@@ -4548,6 +4556,7 @@
+ 
+         NtQueryInformationProcess( GetCurrentProcess(), ProcessDebugPort, &port, sizeof(port), NULL );
+         if (port) process_breakpoint();
++        TRACE_(wine_startup)( "phase PE entry ready\n" );
+     }
+     else
+     {
+--- a/dlls/user32/user_main.c
++++ b/dlls/user32/user_main.c
+@@ -28,6 +28,7 @@
+ 
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(graphics);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ WINE_DECLARE_DEBUG_CHANNEL(message);
+ 
+ HMODULE user32_module = 0;
+@@ -203,11 +204,13 @@
+  */
+ static BOOL process_attach(void)
+ {
++    TRACE_(wine_startup)( "phase USER32 attach begin\n" );
+     NtCurrentTeb()->Peb->KernelCallbackTable = kernel_callback_table;
+     RegisterWaitForInputIdle( WaitForInputIdle );
+ 
+     winproc_init();
+     SYSPARAMS_Init();
++    TRACE_(wine_startup)( "phase USER32 sysparams ready\n" );
+     return TRUE;
+ }
+ 
+@@ -245,6 +248,7 @@
+         ret = process_attach();
+         if(ret)
+             imm32_module = LoadLibraryW(L"imm32.dll");
++        TRACE_(wine_startup)( "phase USER32 attach ready\n" );
+         break;
+     case DLL_THREAD_DETACH:
+         thread_detach();
+--- a/dlls/win32u/winstation.c
++++ b/dlls/win32u/winstation.c
+@@ -40,6 +40,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(winstation);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ WINE_DECLARE_DEBUG_CHANNEL(win);
+ 
+ 
+@@ -858,6 +859,7 @@
+         ps_attr.Attributes[0].ValuePtr     = (WCHAR *)appnameW;
+         ps_attr.Attributes[0].ReturnLength = NULL;
+ 
++        TRACE_(wine_startup)( "phase desktop explorer spawn begin\n" );
+         if (NtCurrentTeb64() && !NtCurrentTeb64()->TlsSlots[WOW64_TLS_FILESYSREDIR])
+         {
+             NtCurrentTeb64()->TlsSlots[WOW64_TLS_FILESYSREDIR] = TRUE;
+@@ -872,9 +874,13 @@
+                                           &create_info, &ps_attr );
+         if (!status)
+         {
++            DWORD idle;
++
+             NtResumeThread( thread, NULL );
+             TRACE_(win)( "started explorer\n" );
+-            NtUserWaitForInputIdle( process, 10000, FALSE );
++            TRACE_(wine_startup)( "phase desktop explorer idle wait begin\n" );
++            idle = NtUserWaitForInputIdle( process, 10000, FALSE );
++            TRACE_(wine_startup)( "phase desktop explorer idle wait returned %#x\n", idle );
+             NtClose( thread );
+             NtClose( process );
+         }
+--- a/dlls/win32u/driver.c
++++ b/dlls/win32u/driver.c
+@@ -35,6 +35,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(driver);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+ 
+ static const struct user_driver_funcs lazy_load_driver;
+@@ -951,7 +952,9 @@
+ 
+     asciiz_to_unicode( driver_load_error, "The explorer process failed to start." );  /* default error */
+     /* wait for graphics driver to be ready */
++    TRACE_(wine_startup)( "phase desktop driver WM_NULL wait begin\n" );
+     send_message( hwnd, WM_NULL, 0, 0 );
++    TRACE_(wine_startup)( "phase desktop driver WM_NULL wait returned\n" );
+ 
+     guid_atom = HandleToULong( NtUserGetProp( hwnd, prop_nameW ));
+     memcpy( key, guid_key_prefixW, sizeof(guid_key_prefixW) );
+@@ -980,7 +983,9 @@
+         {
+             void *ret_ptr;
+             ULONG ret_len;
++            TRACE_(wine_startup)( "phase desktop driver load callback begin\n" );
+             ret = !KeUserModeCallback( NtUserLoadDriver, info->Data, info->DataLength, &ret_ptr, &ret_len );
++            TRACE_(wine_startup)( "phase desktop driver load callback returned\n" );
+         }
+         else
+         {
+--- a/dlls/winex11.drv/x11drv_main.c
++++ b/dlls/winex11.drv/x11drv_main.c
+@@ -54,6 +54,7 @@
+ #include "wine/vulkan_driver.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(x11drv);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ WINE_DECLARE_DEBUG_CHANNEL(synchronous);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+ 
+@@ -625,7 +626,10 @@
+ static NTSTATUS x11drv_init( void *arg )
+ {
+     Display *display;
+-    void *libx11 = dlopen( SONAME_LIBX11, RTLD_NOW|RTLD_GLOBAL );
++    void *libx11;
++
++    TRACE_(wine_startup)( "phase X11 init begin\n" );
++    libx11 = dlopen( SONAME_LIBX11, RTLD_NOW|RTLD_GLOBAL );
+ 
+     if (!libx11)
+     {
+@@ -644,6 +648,7 @@
+ 
+     if (!XInitThreads()) ERR( "XInitThreads failed, trouble ahead\n" );
+     if (!(display = XOpenDisplay( NULL ))) return STATUS_UNSUCCESSFUL;
++    TRACE_(wine_startup)( "phase X11 display connected\n" );
+ 
+     fcntl( ConnectionNumber(display), F_SETFD, 1 ); /* set close on exec flag */
+     root_window = DefaultRootWindow( display );
+@@ -668,6 +673,7 @@
+     X11DRV_XF86VM_Init();
+     /* initialize XRandR */
+     X11DRV_XRandR_Init();
++    TRACE_(wine_startup)( "phase X11 display extensions ready\n" );
+ #ifdef SONAME_LIBXCOMPOSITE
+     X11DRV_XComposite_Init();
+ #endif
+@@ -679,6 +685,7 @@
+ 
+     init_icm_profile();
+     init_user_driver();
++    TRACE_(wine_startup)( "phase X11 init ready\n" );
+     return STATUS_SUCCESS;
+ }
+ 
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -36,6 +36,7 @@
+ #include "resource.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ 
+ #define DESKTOP_CLASS_ATOM ((LPCWSTR)MAKEINTATOM(32769))
+ #define DESKTOP_ALL_ACCESS 0x01ff
+@@ -1211,6 +1212,7 @@
+     DWORD id;
+     NTSTATUS status;
+ 
++    TRACE_(wine_startup)( "phase explorer desktop entry\n" );
+     /* get the rest of the command line (if any) */
+     while (*p && !is_whitespace(*p)) p++;
+     if (*p)
+@@ -1246,7 +1248,9 @@
+ 
+     UuidCreate( &guid );
+     TRACE( "display guid %s\n", debugstr_guid(&guid) );
++    TRACE_(wine_startup)( "phase explorer graphics driver load begin\n" );
+     load_graphics_driver( driver, &guid );
++    TRACE_(wine_startup)( "phase explorer graphics driver load returned\n" );
+ 
+     if (name && width && height)
+     {
+@@ -1266,6 +1270,7 @@
+     status = NtSetInformationProcess( GetCurrentProcess(), ProcessWineGrantAdminToken, NULL, 0 );
+     if (status) WARN( "couldn't set admin token for desktop, error %08lx\n", status );
+ 
++    TRACE_(wine_startup)( "phase explorer desktop create begin\n" );
+     /* create the desktop window */
+     hwnd = CreateWindowExW( 0, DESKTOP_CLASS_ATOM, NULL,
+                             WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, 0, 0, 0, 0, 0, 0, 0, &guid );
+@@ -1276,6 +1281,7 @@
+         CreateWindowExW( 0, L"Message", NULL, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                          0, 0, 100, 100, 0, 0, 0, NULL );
+ 
++        TRACE_(wine_startup)( "phase explorer desktop window and message parent ready\n" );
+         desktop_orig_wndproc = (WNDPROC)SetWindowLongPtrW( hwnd, GWLP_WNDPROC,
+             (LONG_PTR)desktop_wnd_proc );
+         SendMessageW( hwnd, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW( 0, MAKEINTRESOURCEW(OIC_WINLOGO)));
+@@ -1289,10 +1295,12 @@
+         ClipCursor( NULL );
+         initialize_display_settings( width, height );
+         initialize_appbar();
++        TRACE_(wine_startup)( "phase explorer display and clipboard setup ready\n" );
+ 
+         initialize_systray( using_root, enable_shell, show_systray, no_tray_items );
+         if (!using_root && enable_launchers) initialize_launchers( hwnd );
+ 
++        TRACE_(wine_startup)( "phase explorer DDE begin\n" );
+         if ((shell32 = LoadLibraryW( L"shell32.dll" )) &&
+             (pShellDDEInit = (void *)GetProcAddress( shell32, (LPCSTR)188)))
+         {
+@@ -1316,7 +1324,9 @@
+         }
+     }
+ 
++    TRACE_(wine_startup)( "phase explorer shell browser begin\n" );
+     desktopshellbrowserwindow_init();
++    TRACE_(wine_startup)( "phase explorer shell browser ready\n" );
+     shellwindows_init();
+ 
+     /* Ideally we would set the window of an IShellView here, but we never
+@@ -1327,6 +1337,7 @@
+     if (hwnd)
+     {
+         TRACE( "desktop message loop starting on hwnd %p\n", hwnd );
++        TRACE_(wine_startup)( "phase explorer first message loop\n" );
+         while (GetMessageW( &msg, 0, 0, 0 )) DispatchMessageW( &msg );
+         TRACE( "desktop message loop exiting for hwnd %p\n", hwnd );
+     }
+@@ -2569,12 +2580,14 @@
+     InitializeCriticalSectionEx(&shellwindows.cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+     shellwindows.cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": shellwindows.cs");
+ 
++    TRACE_(wine_startup)( "phase explorer ShellWindows COM registration begin\n" );
+     hr = CoRegisterClassObject(&CLSID_ShellWindows,
+         (IUnknown*)&shellwindows_classfactory.IClassFactory_iface,
+         CLSCTX_LOCAL_SERVER,
+         REGCLS_MULTIPLEUSE,
+         &shellwindows_classfactory.classreg);
+ 
++    TRACE_(wine_startup)( "phase explorer ShellWindows COM registration returned\n" );
+     if (FAILED(hr))
+         WARN("Failed to register ShellWindows object: %08lx\n", hr);
+ }
+--- a/programs/notepad/main.c
++++ b/programs/notepad/main.c
+@@ -32,6 +32,9 @@
+ #include "main.h"
+ #include "dialog.h"
+ #include "notepad_res.h"
++#include "wine/debug.h"
++
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ 
+ NOTEPAD_GLOBALS Globals;
+ static ATOM aFINDMSGSTRING;
+@@ -786,6 +789,7 @@
+     MONITORINFO info;
+     INT x, y;
+ 
++    TRACE_(wine_startup)( "phase Notepad app entry\n" );
+     InitCommonControls();
+ 
+     aFINDMSGSTRING = RegisterWindowMessageW(FINDMSGSTRINGW);
+@@ -811,6 +815,7 @@
+ 
+     /* Setup windows */
+ 
++    TRACE_(wine_startup)( "phase Notepad monitor and desktop query begin\n" );
+     monitor = MonitorFromRect( &main_rect, MONITOR_DEFAULTTOPRIMARY );
+     info.cbSize = sizeof(info);
+     GetMonitorInfoW( monitor, &info );
+@@ -823,6 +828,7 @@
+         main_rect.bottom < info.rcWork.top)
+         x = y = CW_USEDEFAULT;
+ 
++    TRACE_(wine_startup)( "phase Notepad main window create begin\n" );
+     Globals.hMainWnd =
+         CreateWindowW(L"Notepad", L"Notepad", WS_OVERLAPPEDWINDOW, x, y,
+                       main_rect.right - main_rect.left, main_rect.bottom - main_rect.top,
+@@ -833,11 +839,13 @@
+         ExitProcess(1);
+     }
+ 
++    TRACE_(wine_startup)( "phase Notepad main window created\n" );
+     NOTEPAD_InitData();
+     DIALOG_FileNew();
+ 
+     ShowWindow(Globals.hMainWnd, show);
+     UpdateWindow(Globals.hMainWnd);
++    TRACE_(wine_startup)( "phase Notepad initial paint returned\n" );
+     DragAcceptFiles(Globals.hMainWnd, TRUE);
+ 
+     HandleCommandLine(GetCommandLineW());

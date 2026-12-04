@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Build the staged BKL3 payload used by the BlesKernOS CD installer.
 
-The text-mode installer copies only a small bootable bootstrap plus four BKL3
-packages.  On the first HDD boot, native SETUP.BEX chooses the user settings
-and extracts CORE, PROGRAMS and ASSETS; WINE is optional.
+The text-mode installer copies a bootable bootstrap. On the first HDD boot,
+native SETUP.BEX applies settings and extracts the selected BKL3 packages.
 """
 from __future__ import annotations
 
 import argparse
 import binascii
+import hashlib
+import json
 import shutil
 import struct
 from pathlib import Path
@@ -20,11 +21,12 @@ MAX_CHAIN = 32
 METHOD_STORE = 0
 METHOD_LZSS = 1
 
-TERMS_TEXT = """BlesKernOS 1.0 - Terminos y condiciones\r\n\r\nBlesKernOS se distribuye bajo la licencia MIT. Se permite usar, copiar, modificar, combinar, publicar, distribuir, sublicenciar y vender copias del software, siempre que se conserve el aviso de copyright y el texto de la licencia.\r\n\r\nEl software se entrega "tal cual", sin garantias expresas ni implicitas. Los autores no son responsables por danos, perdida de datos o cualquier reclamo derivado de su uso.\r\n\r\nAlgunos componentes de terceros conservan sus propias licencias y avisos. La instalacion no cambia esas condiciones. Consulte README.TXT y la documentacion incluida para conocer sus atribuciones.\r\n\r\nEl codigo de licencia de esta version es solamente una interfaz de prueba: cualquier codigo no vacio es aceptado y no activa ni restringe funciones.\r\n"""
+TERMS_TEXT = """BlesKernOS 0.10 - Terminos y condiciones\r\n\r\nBlesKernOS se distribuye bajo la licencia MIT. Se permite usar, copiar, modificar, combinar, publicar, distribuir, sublicenciar y vender copias del software, siempre que se conserve el aviso de copyright y el texto de la licencia.\r\n\r\nEl software se entrega "tal cual", sin garantias expresas ni implicitas. Los autores no son responsables por danos, perdida de datos o cualquier reclamo derivado de su uso.\r\n\r\nAlgunos componentes de terceros conservan sus propias licencias y avisos. La instalacion no cambia esas condiciones. Consulte README.TXT y la documentacion incluida para conocer sus atribuciones.\r\n"""
 
 START_INI = """[START]\r\nBoot=Setup\r\nProgram=/SYSTEM/PROGRAMS/SETUP.BEX\r\nPackages=/SYSTEM/SETUP\r\n"""
 
 PACKAGE_INI = """[PACKAGES]\r\nCore=/SYSTEM/SETUP/CORE.BKL\r\nPrograms=/SYSTEM/SETUP/PROGRAMS.BKL\r\nAssets=/SYSTEM/SETUP/ASSETS.BKL\r\nWine=/SYSTEM/SETUP/WINE.BKL\r\n"""
+SETUP_FONTS = {"SYSTEM/FONTS/ARIMO.BFN", "SYSTEM/FONTS/HELVETICABOLDBITMAP.BFN"}
 
 
 def encode_lzss(data: bytes) -> bytes:
@@ -111,6 +113,8 @@ def classify(relative: Path) -> str | None:
     # Required before the graphical first-boot setup starts.
     if text.startswith("SYSTEM/DRIVERS/"):
         return None
+    if text in SETUP_FONTS:
+        return None
     # The kernel launches Vision BEFORE SETUP.BEX can unpack PROGRAMS.BKL.
     # Stage the real GUI service as part of the bootable first-run environment.
     if text == "SYSTEM/SERVICES/VISION.BEX":
@@ -120,23 +124,24 @@ def classify(relative: Path) -> str | None:
     if text in {"SYSTEM/WALLPAPR/NOCHE.BMP", "SYSTEM/WALLPAPR/CLASSIC.BMP"}:
         return None
 
-    if (text.startswith("SYSTEM/LIBS/WINE/") or
-            text.startswith("SYSTEM/LIBS/WIN32/") or
-            text.startswith("SYSTEM/WIN32/") or
-            text == "SYSTEM/PROGRAMS/WINE.O"):
+    if (text.startswith(("OPT/WINE/", "WINEGATE/", "SYSTEM/WINE/", "DOCS/WINE/",
+                         "SYSTEM/LIBS/WINE/", "SYSTEM/LIBS/WIN32/", "SYSTEM/WIN32/")) or
+            text in {"SYSTEM/PROGRAMS/WINE.O", "SYSTEM/PROGRAMS/WINE.BEX",
+                     "SYSTEM/CONTROL/WINE.CPL"}):
         return "WINE"
 
-    if (text.startswith("SYSTEM/PROGRAMS/") or
+    if (text.startswith(("ICONS/", "DESKTOP/", "SYSTEM/CONTROL/", "SYSTEM/SERVICES/")) or
+            text in {"SYSTEM/GRAPHICS.PAK", "SYSTEM/PROGRAMS/FILE.BEX",
+                     "SYSTEM/PROGRAMS/RUNBOX.BEX", "SYSTEM/PROGRAMS/SHELL.BEX",
+                     "SYSTEM/PROGRAMS/TEXTEDITOR.BEX"}):
+        return "CORE"
+
+    if (text.startswith(("SYSTEM/PROGRAMS/", "SYSTEM/DEVEL/")) or
             text.startswith("SYSTEM/COMMANDS/") or
-            text.startswith("SYSTEM/CONTROL/") or
-            text.startswith("SYSTEM/SCREENS/") or
-            text.startswith("SYSTEM/SERVICES/")):
+            text.startswith("SYSTEM/SCREENS/")):
         return "PROGRAMS"
 
-    if (text.startswith("ICONS/") or
-            text == "SYSTEM/GRAPHICS.PAK" or
-            text.startswith("DESKTOP/") or
-            text.startswith("DOCUMENTS/") or
+    if (text.startswith("DOCUMENTS/") or
             text.startswith("DOCS/") or
             text.startswith("MISC/") or
             text.startswith("SYSTEM/WALLPAPR/") or
@@ -147,7 +152,8 @@ def classify(relative: Path) -> str | None:
     return "CORE"
 
 
-def archive_for(root: Path, files: list[Path]) -> tuple[bytes, dict[str, int]]:
+def archive_for(root: Path, files: list[Path],
+                modes: dict[str, int] | None = None) -> tuple[bytes, dict[str, int]]:
     directories: set[Path] = set()
     for file in files:
         parent = file.relative_to(root).parent
@@ -178,10 +184,13 @@ def archive_for(root: Path, files: list[Path]) -> tuple[bytes, dict[str, int]]:
         raw_total += len(raw)
         stored += method == METHOD_STORE
         lzss += method == METHOD_LZSS
-        out.append(2)
+        mode = modes.get(rel, 0o644) if modes is not None else 0o644
+        out.append(2 if mode == 0o644 else 3)
         out += struct.pack("<H", len(path_bytes))
         out += path_bytes
         out += struct.pack("<BIII", method, len(raw), len(packed), crc)
+        if mode != 0o644:
+            out += struct.pack("<H", mode)
         out += packed
     out.append(0)
     return bytes(out), {
@@ -200,14 +209,28 @@ def main() -> int:
     parser.add_argument("--source-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--setup-exe", type=Path, required=True)
+    parser.add_argument("--mode-manifest", type=Path)
+    parser.add_argument("--package-dir", type=Path,
+                        help="put BKL files on the CD outside the copied bootstrap")
     args = parser.parse_args()
 
     source = args.source_root.resolve()
     output = args.output.resolve()
+    setup_dir = output / "SYSTEM" / "SETUP"
+    package_dir = args.package_dir.resolve() if args.package_dir else setup_dir
+    if args.package_dir and (package_dir == output or output in package_dir.parents
+                             or package_dir == source or source in package_dir.parents):
+        raise SystemExit("--package-dir must be outside the bootstrap and source trees")
     if not source.is_dir():
         raise SystemExit(f"Missing source root: {source}")
     if not args.setup_exe.is_file():
         raise SystemExit(f"Missing SETUP.BEX object: {args.setup_exe}")
+    modes = None
+    if args.mode_manifest is not None:
+        modes = json.loads(args.mode_manifest.read_text(encoding="utf-8"))
+        if not isinstance(modes, dict) or any(type(mode) is not int or not 0 <= mode <= 0o777
+                                              for mode in modes.values()):
+            raise SystemExit(f"Invalid BFS4 file modes: {args.mode_manifest}")
 
     if output.exists():
         shutil.rmtree(output)
@@ -238,7 +261,12 @@ def main() -> int:
         raise RuntimeError("CLASSIC.BMP is required by the default desktop")
     shutil.copyfile(classic, output / "SYSTEM" / "WALLPAPR" / "CLASSIC.BMP")
     (output / "SYSTEM" / "USER" / "START.INI").write_text(START_INI, encoding="ascii")
-    (output / "SYSTEM" / "SETUP" / "PACKAGES.INI").write_text(PACKAGE_INI, encoding="ascii")
+    package_dir.mkdir(parents=True, exist_ok=True)
+    package_ini = PACKAGE_INI
+    if args.package_dir:
+        package_ini = PACKAGE_INI.replace("[PACKAGES]\r\n", "[PACKAGES]\r\nMedia=CDROM\r\n")
+        package_ini = package_ini.replace("=/SYSTEM/SETUP/", "=/CDROM/INSTALL/PACKAGES/")
+    (setup_dir / "PACKAGES.INI").write_text(package_ini, encoding="ascii")
     (output / "SYSTEM" / "SETUP" / "TERMS.TXT").write_text(TERMS_TEXT, encoding="utf-8")
 
     groups: dict[str, list[Path]] = {name: [] for name in ("CORE", "PROGRAMS", "ASSETS", "WINE")}
@@ -248,19 +276,31 @@ def main() -> int:
         rel = path.relative_to(source)
         if any(part.upper() == "SYSTEM VOLUME INFORMATION" for part in rel.parts):
             continue
+        if rel.as_posix().upper() in SETUP_FONTS:
+            target = output / "SYSTEM" / "FONTS" / path.name.upper()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target)
+            continue
         group = classify(rel)
         if group:
             groups[group].append(path)
 
-    lines = ["BlesKernOS 1.0 staged CD installer", "Format: BKL3 (LZSS-4K + STORE + CRC32)"]
+    lines = ["BlesKernOS 0.10 staged CD installer", "Format: BKL3 (LZSS-4K + STORE + CRC32)"]
     grand_raw = 0
     grand_packed = 0
+    media_digest = hashlib.sha256()
+    catalog = []
     for name in ("CORE", "PROGRAMS", "ASSETS", "WINE"):
-        archive, stats = archive_for(source, groups[name])
-        destination = output / "SYSTEM" / "SETUP" / f"{name}.BKL"
+        archive, stats = archive_for(source, groups[name], modes)
+        destination = package_dir / f"{name}.BKL"
         destination.write_bytes(archive)
+        if args.package_dir:
+            media_digest.update(name.encode("ascii"))
+            media_digest.update(struct.pack("<Q", len(archive)))
+            media_digest.update(archive)
         grand_raw += stats["raw"]
         grand_packed += stats["packed"]
+        catalog.append(f"{name} {stats['files']} {stats['raw']}")
         ratio = stats["packed"] * 100.0 / stats["raw"] if stats["raw"] else 0.0
         lines.append(
             f"{name}: files={stats['files']} raw={stats['raw']} bkl={stats['packed']} "
@@ -272,6 +312,13 @@ def main() -> int:
     lines.append(f"TOTAL: raw={grand_raw} bkl={grand_packed} ratio={overall:.2f}%")
     (output / "SYSTEM" / "SETUP" / "MANIFEST.TXT").write_text(
         "\n".join(lines) + "\n", encoding="utf-8")
+    if args.package_dir:
+        (setup_dir / "CATALOG.TXT").write_text(
+            "BKL3-COMPONENTS-1\n" + "\n".join(catalog) + "\n", encoding="ascii"
+        )
+        media_id = media_digest.hexdigest().encode("ascii")
+        (setup_dir / "CDMEDIA.ID").write_bytes(media_id)
+        (package_dir / "CDMEDIA.ID").write_bytes(media_id)
     print(f"[BKL3-CD] Total: {grand_raw} -> {grand_packed} bytes ({overall:.2f}%)")
     return 0
 

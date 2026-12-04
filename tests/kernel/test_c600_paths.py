@@ -115,10 +115,13 @@ int main(void) {
   }
  }
  dev.bulk_in_packet=dev.bulk_out_packet=64;
+ unsigned batch=64U*UHCI_MAX_TD;
+ if(batch>UHCI_BULK_DMA_SIZE)batch=UHCI_BULK_DMA_SIZE;
+ assert(batch*3U<=sizeof(data));
  calls=position=largest=fail_call=0;stop_call=2;unsigned actual;
- assert(uhci_bulk_unlocked(&dev,true,data,20000,"short",1000,&actual)&&actual==12288&&calls==2);
+ assert(uhci_bulk_unlocked(&dev,true,data,batch*3U,"short",1000,&actual)&&actual==batch+batch/2U&&calls==2);
  calls=position=largest=stop_call=0;fail_call=2;
- assert(!uhci_bulk_unlocked(&dev,true,data,20000,"failed",1000,&actual)&&actual==8192);
+ assert(!uhci_bulk_unlocked(&dev,true,data,batch*3U,"failed",1000,&actual)&&actual==batch);
  assert(!uhci_bulk_unlocked(&dev,true,NULL,1,"null",1000,&actual));
  uhci_td_t chain[128];memset(chain,0,sizeof(chain));
  for(unsigned i=0;i<128;i++) {

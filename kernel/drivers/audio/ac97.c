@@ -24,6 +24,7 @@
 #define AC97_GLOB_STA        0x30U
 
 #define AC97_SR_DCH          0x0001U
+#define AC97_SR_LVBCI        0x0004U
 #define AC97_SR_FIFOE        0x0010U
 #define AC97_SR_CLEAR        0x001CU
 #define AC97_CR_RUN          0x01U
@@ -130,6 +131,9 @@ static bool g_ac97_short_ring_done_reported;
 static bool g_ac97_direct_reported;
 static int16_t *g_ac97_direct_buffer;
 static volatile bool g_ac97_direct_active;
+static bool g_ac97_pcm_stream;
+static uint32_t g_ac97_stream_sent, g_ac97_stream_retired;
+static uint16_t g_ac97_stream_lengths[AC97_BDL_COUNT];
 
 /*
  * AC97 state is shared by the PCM API caller and the ac97-mixer worker.
@@ -533,6 +537,7 @@ static bool ac97_start_stream(void) {
     uint32_t filled = 0;
     uint32_t target;
     ac97_channel_reset();
+    ac97_prepare_ring_bdl();
     g_ac97_producer_seq = 0;
     g_ac97_current_seq = 0;
     g_ac97_last_civ = 0;
@@ -594,6 +599,10 @@ static void ac97_poll_stream(void) {
     }
     delta = (uint8_t)((civ - g_ac97_last_civ) & 0x1FU);
     if (delta && delta < 16U) {
+        if (g_ac97_pcm_stream) {
+            for (uint8_t i = 0; i < delta; ++i)
+                g_ac97_stream_retired += g_ac97_stream_lengths[(g_ac97_last_civ + i) & 31U];
+        }
         g_ac97_current_seq += delta;
         g_ac97_last_civ = civ;
     }
@@ -601,7 +610,14 @@ static void ac97_poll_stream(void) {
         ac97_outw((g_ac97_nabm + g_ac97_po_sr),
                   (uint16_t)(status & AC97_SR_CLEAR));
 
-    if ((status & AC97_SR_DCH) && g_ac97_observed_running) {
+    if ((status & AC97_SR_DCH) &&
+        (g_ac97_observed_running || (g_ac97_pcm_stream && (status & AC97_SR_LVBCI)))) {
+        if (g_ac97_pcm_stream) {
+            g_ac97_stream_retired = g_ac97_stream_sent;
+            g_ac97_pcm_stream = false;
+            g_ac97_streaming = false;
+            return;
+        }
         if (g_ac97_direct_active) {
             int16_t *finished = ac97_take_direct_buffer();
             g_ac97_streaming = false;
@@ -626,7 +642,7 @@ static void ac97_poll_stream(void) {
         }
         return;
     }
-    if (!g_ac97_direct_active && delta && delta < 16U)
+    if (!g_ac97_direct_active && !g_ac97_pcm_stream && delta && delta < 16U)
         ac97_fill_ahead();
     timeout_ticks = pit_get_frequency_hz();
     if (!timeout_ticks) timeout_ticks = 100U;
@@ -657,6 +673,8 @@ static void ac97_poll_stream(void) {
         ac97_clear_voices();
         direct = ac97_take_direct_buffer();
         ac97_prepare_ring_bdl();
+        g_ac97_stream_retired = g_ac97_stream_sent;
+        g_ac97_pcm_stream = false;
         g_ac97_streaming = false;
         if (direct) kfree(direct);
     }
@@ -703,6 +721,8 @@ static void ac97_stop_locked(void) {
 
     /* Retire ownership before the channel reset can expose DCH. */
     direct = ac97_take_direct_buffer();
+    g_ac97_stream_retired = g_ac97_stream_sent;
+    g_ac97_pcm_stream = false;
     g_ac97_streaming = false;
     ac97_clear_voices();
     if (g_ac97_present) ac97_channel_reset();
@@ -744,7 +764,7 @@ static bool ac97_play_pcm_u8(const uint8_t *samples, uint32_t length,
             if (result) {
                 if (!g_ac97_streaming) {
                     result = ac97_start_stream();
-                } else {
+                } else if (!g_ac97_pcm_stream) {
                     ac97_fill_ahead();
                     if (!g_ac97_continuous_ring_reported) {
                         SOUND_LOG("[AC97] PCM ring continuo: refill <= %u descriptor(es)\n",
@@ -825,6 +845,73 @@ static bool ac97_sb16_busy(void) { return false; }
 static const char *ac97_pcm_name(void) {
     return g_ac97_controller ? g_ac97_controller->name
                              : "AC'97 ICH-compatible";
+}
+
+static int16_t ac97_stream_sample(int16_t input, uint8_t gain, int16_t native) {
+    int32_t sample = input * (int32_t)gain / 100 + native;
+    if (sample > 32767) return 32767;
+    if (sample < -32768) return -32768;
+    return (int16_t)sample;
+}
+
+static bool ac97_stream_write(const int16_t *samples, uint32_t frames, uint8_t gain,
+                              uint32_t *end) {
+    if (!frames || frames > AC97_BUFFER_FRAMES) return false;
+    ac97_state_lock();
+    ac97_poll_stream();
+    if (!g_ac97_present ||
+        (g_ac97_streaming && (!g_ac97_pcm_stream || ac97_ring_queued() >= 2U))) {
+        ac97_state_unlock();
+        return false;
+    }
+    bool start = !g_ac97_streaming;
+    if (start) {
+        ac97_channel_reset();
+        g_ac97_producer_seq = g_ac97_current_seq = g_ac97_last_civ = 0;
+    }
+    uint8_t index = (uint8_t)(g_ac97_producer_seq & (AC97_BDL_COUNT - 1U));
+    int16_t *output = g_ac97_buffers[index];
+    uint32_t native_frames = ac97_has_active_voice() ? ac97_render(output, frames) : 0;
+    for (uint32_t i = 0; i < frames * 2U; ++i)
+        output[i] = ac97_stream_sample(samples[i], gain, i < native_frames * 2U ? output[i] : 0);
+    g_ac97_stream_lengths[index] = (uint16_t)frames;
+    g_ac97_bdl[index].samples = ac97_descriptor_length(frames);
+    g_ac97_bdl[index].control = 0;
+    ++g_ac97_producer_seq;
+    g_ac97_stream_sent += frames;
+    *end = g_ac97_stream_sent;
+    ac97_dma_publish();
+    if (start) {
+        ac97_outl(g_ac97_nabm + AC97_PO_BDBAR, (uint32_t)(uintptr_t)g_ac97_bdl);
+        g_ac97_observed_running = false;
+        g_ac97_start_retries = 0;
+        g_ac97_start_tick = pit_get_ticks();
+        g_ac97_pcm_stream = true;
+        g_ac97_streaming = true;
+    }
+    ac97_outb(g_ac97_nabm + AC97_PO_LVI, index);
+    if (start) ac97_run_with_lvi_kick(index);
+    ac97_state_unlock();
+    return true;
+}
+
+static uint32_t ac97_stream_played(void) {
+    ac97_state_lock();
+    ac97_poll_stream();
+    uint32_t played = g_ac97_stream_retired;
+    if (g_ac97_pcm_stream) {
+        uint16_t picb = g_ac97_po_sr == AC97_PO_SIS_SR ? AC97_PO_SR : AC97_PO_SIS_SR;
+        uint32_t remaining = ac97_inw(g_ac97_nabm + picb);
+        remaining /= ac97_descriptor_length(1);
+        uint32_t frames = g_ac97_stream_lengths[g_ac97_last_civ];
+        /* CIV may advance between the two bus reads. In that case keep the
+         * last complete descriptor as the conservative position. */
+        if (remaining && remaining <= frames &&
+            (ac97_inb(g_ac97_nabm + AC97_PO_CIV) & 31U) == g_ac97_last_civ)
+            played += frames - remaining;
+    }
+    ac97_state_unlock();
+    return played;
 }
 
 static bool ac97_codec_ready(void) {
@@ -990,6 +1077,7 @@ static bool ac97_init(void) {
         g_ac97_present = false;
         return false;
     }
+    (void)sound_register_stream(&ops, ac97_stream_write, ac97_stream_played);
     SOUND_LOG("[AC97] %s %x:%x NAM=%x NABM=%x codec=%x:%x\n",
             g_ac97_controller->name,
             g_ac97_pci->vendor_id, g_ac97_pci->device_id,

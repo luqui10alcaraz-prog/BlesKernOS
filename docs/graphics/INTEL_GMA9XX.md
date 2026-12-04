@@ -3,6 +3,10 @@
 `INTELGMA.DVR` cubre los chipsets Intel 915, 945, 946, G33/G35, Q33/Q35/Q965
 y GM/GME965 (GMA 900, 950, 3000, 3100, X3000, X3100 y X3500).
 
+El mismo módulo incluye un backend distinto para Intel 852/855 Gen2:
+[estado y ampliación 3D](INTEL_GEN2_FLUID_2026-10-30.md). Las limitaciones de
+3D Gen3/Gen4 descritas abajo no se refieren a ese backend.
+
 ## Estrategia segura
 
 El BIOS configura reloj, pipe, panel LVDS y el modo VESA de arranque. El

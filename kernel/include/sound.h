@@ -34,6 +34,11 @@ typedef struct {
 } sound_driver_ops_t;
 
 bool sound_register_driver(const sound_driver_ops_t *ops);
+/* Optional continuous interleaved S16 stereo at 48000 Hz. The driver
+ * registers this separately to preserve the external sound driver ABI. */
+bool sound_register_stream(const sound_driver_ops_t *owner,
+        bool (*write)(const int16_t *, uint32_t, uint8_t, uint32_t *),
+        uint32_t (*played)(void));
 
 void sound_init(void);
 void sound_play(uint32_t frequency_hz);
@@ -50,6 +55,9 @@ bool sound_play_file(const char *path);
 void sound_poll(void);
 bool sound_pcm_available(void);
 bool sound_pcm_is_busy(void);
+bool sound_stream_available(void);
+bool sound_stream_write(const int16_t *samples, uint32_t frames, uint32_t *end);
+uint32_t sound_stream_played(void);
 bool sound_has_sb16(void);
 bool sound_sb16_play_tone(uint32_t frequency_hz, uint32_t duration_ms);
 bool sound_sb16_is_busy(void);

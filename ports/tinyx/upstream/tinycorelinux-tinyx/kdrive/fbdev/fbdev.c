@@ -482,6 +482,20 @@ static Bool fbdevSetShadow(ScreenPtr pScreen)
 	return KdShadowSet(pScreen, scrpriv->randr, update, window);
 }
 
+#ifdef BLESK
+static const unsigned bles_modes[][2] = {{400, 300}, {640, 480}, {800, 600}, {1024, 768}};
+
+static Bool blesModeFits(const FbdevPriv *priv, unsigned width, unsigned height)
+{
+    if (width == priv->var.xres && height == priv->var.yres)
+        return TRUE;
+    for (unsigned i = 0; i < sizeof(bles_modes) / sizeof(*bles_modes); ++i)
+        if (width == bles_modes[i][0] && height == bles_modes[i][1])
+            return width <= priv->var.xres && height <= priv->var.yres;
+    return FALSE;
+}
+#endif
+
 static Bool fbdevRandRGetInfo(ScreenPtr pScreen, Rotation * rotations)
 {
 	KdScreenPriv(pScreen);
@@ -499,10 +513,25 @@ static Bool fbdevRandRGetInfo(ScreenPtr pScreen, Rotation * rotations)
 	if (n == pScreen->numDepths)
 		return FALSE;
 
-	pSize = RRRegisterSize(pScreen,
-			       screen->width,
-			       screen->height,
-			       screen->width_mm, screen->height_mm);
+#ifdef BLESK
+    FbdevPriv *priv = screen->card->driver;
+    pSize = RRRegisterSize(pScreen, screen->width, screen->height,
+                           screen->width_mm * screen->width / priv->var.xres,
+                           screen->height_mm * screen->height / priv->var.yres);
+    *rotations = RR_Rotate_0;
+    RRRegisterSize(pScreen, priv->var.xres, priv->var.yres,
+                   screen->width_mm, screen->height_mm);
+    for (unsigned i = 0; i < sizeof(bles_modes) / sizeof(*bles_modes); ++i) {
+        unsigned width = bles_modes[i][0], height = bles_modes[i][1];
+        if (blesModeFits(priv, width, height))
+            RRRegisterSize(pScreen, width, height,
+                           screen->width_mm * width / priv->var.xres,
+                           screen->height_mm * height / priv->var.yres);
+    }
+#else
+    pSize = RRRegisterSize(pScreen, screen->width, screen->height,
+                           screen->width_mm, screen->height_mm);
+#endif
 
 	randr = KdSubRotation(scrpriv->randr, screen->randr);
 
@@ -525,6 +554,24 @@ fbdevRandRSetConfig(ScreenPtr pScreen,
 	int oldmmwidth;
 	int oldmmheight;
 	int newwidth, newheight, newmmwidth, newmmheight;
+
+#ifdef BLESK
+    FbdevPriv *priv = screen->card->driver;
+    if (randr != RR_Rotate_0 || !blesModeFits(priv, pSize->width, pSize->height))
+        return FALSE;
+
+    /* Keep the transport allocation and stride. Resize the X root
+     * and pixmap to the selected viewport. */
+    if (!(*pScreen->ModifyPixmapHeader)(fbGetScreenPixmap(pScreen),
+            pSize->width, pSize->height, screen->fb.depth,
+            screen->fb.bitsPerPixel, priv->fix.line_length, priv->fb))
+        return FALSE;
+    screen->width = pScreen->width = pSize->width;
+    screen->height = pScreen->height = pSize->height;
+    pScreen->mmWidth = pSize->mmWidth;
+    pScreen->mmHeight = pSize->mmHeight;
+    return TRUE;
+#endif
 
 	if (screen->randr & (RR_Rotate_0 | RR_Rotate_180)) {
 		newwidth = pSize->width;

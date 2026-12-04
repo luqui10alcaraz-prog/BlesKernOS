@@ -61,7 +61,22 @@ typedef struct gfx3d_driver_ops {
                               const uint32_t *pixels, uint32_t source_pitch);
     /* Optional tail for a Gallium winsys, checked through descriptor_size. */
     bool (*virgl)(bles_virgl_t *request, void *data);
+    /* Optional append-only v3 extension. */
+    bool (*draw_triangles_dual)(gfx3d_surface_handle_t target,
+                                gfx3d_surface_handle_t texture0,
+                                gfx3d_surface_handle_t texture1,
+                                const gfx3d_vertex2_t *vertices,
+                                uint32_t vertex_count, uint32_t flags,
+                                uint32_t flags2, uint32_t *fence_out);
+    bool (*video_upload)(gfx3d_surface_handle_t handle,const void *data,uint32_t pitch,uint32_t capacity);
+    bool (*video_draw)(gfx3d_surface_handle_t source,gfx3d_surface_handle_t target,
+                       const gfx_rect_t *destination,const gfx_rect_t *clip,uint32_t *fence);
 } gfx3d_driver_ops_t;
+
+/* Check the size of each optional member before reading it, not sizeof
+ * the latest descriptor. Old modules need not have the appended fields. */
+#define GFX3D_OP_HAS(ops,member) ((ops)->descriptor_size >= \
+    __builtin_offsetof(gfx3d_driver_ops_t,member)+sizeof((ops)->member))
 
 bool gfx3d_register_driver(const gfx3d_driver_ops_t *ops);
 

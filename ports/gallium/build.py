@@ -98,7 +98,7 @@ pkg_config_libdir = ['{pc}']
 c_args = ['-march=pentium3', '-mfpmath=387', '-I{config}']
 cpp_args = ['-march=pentium3', '-mfpmath=387', '-I{config}']
 """)
-    meson=[ROOT/'build/wine/gallium/venv/bin/python','-m','mesonbuild.mesonmain'];build=WORK/'glmark-build'
+    meson=['/home/lucas/.cache/bleskernos-gallium/venv/bin/python','-m','mesonbuild.mesonmain'];build=WORK/'glmark-build'
     if not (build/'build.ninja').exists():
         run([*meson,'setup',build,source,'--cross-file',cross,'--buildtype=release','-Dflavors=bles-gl','-Ddata-path=/SYSTEM/SHARE/GLMARK2'])
     else:

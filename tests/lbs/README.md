@@ -78,12 +78,3 @@ código RO. Las tablas y resultados están en `evidence/sharing/`. El runner
 instala kernel y stage2 actuales en una copia; rechaza pares con checksum
 incompatible. No ejecutar dos pruebas con los mismos argumentos a la vez.
 Véase [LBS-SHARING.md](../../docs/native/LBS-SHARING.md).
-
-
-La migración ampliada comprende 140 clientes y 15 módulos; los conteos anteriores
-son históricos. `docs/native/LBS-TOTAL.md` contiene la evidencia de esta entrega.
-Las pruebas host adicionales son `test_archive_host.py`, `test_media_host.py`,
-`test_payload_selection.py` y `../kernel/test_imageviewer_render.py`. El runner
-`run_commands.py` prueba archivos reales a través de los comandos dinámicos.
-`run_migration.py --extras` verifica los extras GUI declarados; no confundirlo
-con una prueba funcional completa del servidor Freeciv.

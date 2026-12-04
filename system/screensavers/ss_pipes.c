@@ -11,6 +11,7 @@
 #include "ss_mesa.h"
 #include "ss_scale.h"
 #include "ss_timing.h"
+#include "ss_present.h"
 
 #define SS_INPUT_GRACE_MS 500U
 
@@ -42,6 +43,7 @@ typedef struct {
     gui_desktop_t *desktop;
     gui_program_t *program;
     ss_mesa_surface_t mesa;
+    ss_presenter_t presenter;
     uint32_t *pixels;
     uint16_t render_w;
     uint16_t render_h;
@@ -104,8 +106,10 @@ static void ss_pipes_configure_resolution(ss_pipes_state_t *st,
                                           const gui_desktop_t *desktop) {
     uint32_t w = SS_PIPES_W;
     uint32_t h = SS_PIPES_H;
+    uint32_t max_w=SS_PIPES_RENDER_MAX_W,max_h=SS_PIPES_RENDER_MAX_H;
 
     if (!st) return;
+    if (ss_presenter_available(&st->presenter)) {max_w=320U;max_h=240U;}
 
     if (desktop && desktop->surface.width && desktop->surface.height) {
         w = desktop->surface.width;
@@ -124,13 +128,13 @@ static void ss_pipes_configure_resolution(ss_pipes_state_t *st,
     if (w < 16U) w = SS_PIPES_W;
     if (h < 16U) h = SS_PIPES_H;
 
-    if (w > SS_PIPES_RENDER_MAX_W) {
-        h = h * SS_PIPES_RENDER_MAX_W / w;
-        w = SS_PIPES_RENDER_MAX_W;
+    if (w > max_w) {
+        h = h * max_w / w;
+        w = max_w;
     }
-    if (h > SS_PIPES_RENDER_MAX_H) {
-        w = w * SS_PIPES_RENDER_MAX_H / h;
-        h = SS_PIPES_RENDER_MAX_H;
+    if (h > max_h) {
+        w = w * max_h / h;
+        h = max_h;
     }
 
     st->render_w = (uint16_t)w;
@@ -389,21 +393,27 @@ static void ss_pipes_render_frame(ss_pipes_state_t *st) {
     while (st->rot_y >= 360.0f) st->rot_y -= 360.0f;
     while (st->rot_z >= 360.0f) st->rot_z -= 360.0f;
 
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    for (unsigned attempt = 0U; attempt < 2U; attempt++) {
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    glMatrixMode(GL_MODELVIEW);
-    glLoadIdentity();
-    glTranslatef(0.0f, 0.0f, -18.0f);
-    glRotatef(st->rot_x, 1.0f, 0.0f, 0.0f);
-    glRotatef(st->rot_y, 0.0f, 1.0f, 0.0f);
-    glRotatef(st->rot_z, 0.0f, 0.0f, 1.0f);
+        glMatrixMode(GL_MODELVIEW);
+        glLoadIdentity();
+        glTranslatef(0.0f, 0.0f, -18.0f);
+        glRotatef(st->rot_x, 1.0f, 0.0f, 0.0f);
+        glRotatef(st->rot_y, 0.0f, 1.0f, 0.0f);
+        glRotatef(st->rot_z, 0.0f, 0.0f, 1.0f);
 
-    for (uint32_t i = 0; i < st->segment_count; i++)
-        ss_pipes_draw_segment(&st->segments[i]);
+        for (uint32_t i = 0; i < st->segment_count; i++)
+            ss_pipes_draw_segment(&st->segments[i]);
 
-    if (!ss_mesa_surface_present(&st->mesa)) return;
-    st->pixels = st->mesa.pixels;
-    st->frames++;
+        if (!ss_mesa_surface_present(&st->mesa)) {
+            if (st->mesa.retry_frame) continue;
+            return;
+        }
+        st->pixels = st->mesa.pixels;
+        st->frames++;
+        return;
+    }
 }
 
 static void ss_pipes_blit(gui_surface_t *surface, ss_pipes_state_t *st) {
@@ -424,6 +434,11 @@ static void ss_pipes_paint(gui_program_t *program, gui_desktop_t *desktop,
     uint32_t now;
 
     if (!st || !desktop || !surface || !st->active) return;
+
+    if (st->presenter.active) {
+        bk_gui_gfx_clear(surface,0);
+        return;
+    }
 
     now = bk_sys_uptime_ms();
     if (ss_frame_due(now, &st->last_frame_ms)) {
@@ -448,6 +463,7 @@ static void ss_pipes_cleanup(gui_desktop_t *desktop, ss_pipes_state_t *st) {
         bk_gui_desktop_unregister_program(desktop, program);
     }
 
+    ss_presenter_stop(&st->presenter);
     if (st->gl_ready) ss_mesa_surface_destroy(&st->mesa);
     st->pixels = NULL;
 
@@ -459,13 +475,16 @@ static void ss_pipes_cleanup(gui_desktop_t *desktop, ss_pipes_state_t *st) {
 static bool ss_pipes_event(gui_program_t *program, gui_desktop_t *desktop,
                            const gui_event_t *event) {
     ss_pipes_state_t *st = program ? (ss_pipes_state_t *)program->state : NULL;
+    (void)desktop;
 
     if (!st || !event) return false;
     if (ss_pipes_input_event(event) &&
         (int32_t)(bk_sys_uptime_ms() - st->input_armed_ms) < 0)
         return true;
     if (ss_pipes_input_event(event)) {
-        ss_pipes_cleanup(desktop, st);
+        /* A Ring-3 GUI upcall can interrupt rendering or any main-loop
+         * syscall. The main loop owns teardown after it regains control. */
+        st->active=false;
         return true;
     }
     return false;
@@ -474,10 +493,11 @@ static bool ss_pipes_event(gui_program_t *program, gui_desktop_t *desktop,
 bool ss_pipes_is_active(void);
 bool ss_pipes_handle_global_event(gui_desktop_t *desktop,
                                   const gui_event_t *event) {
+    (void)desktop;
     if (!ss_pipes_is_active() || !ss_pipes_input_event(event)) return false;
     if ((int32_t)(bk_sys_uptime_ms() - g_ss_pipes->input_armed_ms) < 0)
         return true;
-    ss_pipes_cleanup(desktop, g_ss_pipes);
+    g_ss_pipes->active=false;
     return true;
 }
 
@@ -501,23 +521,25 @@ void ss_pipes_open_from_desktop(gui_desktop_t *desktop) {
     st->input_armed_ms = bk_sys_uptime_ms() + SS_INPUT_GRACE_MS;
     ss_pipes_configure_resolution(st, desktop);
 
+    /* Finish GL setup before exposing a paint callback to Ring-3 upcalls. */
+    if (!ss_pipes_init_gl(st)) {
+        ss_pipes_cleanup(desktop,st);
+        return;
+    }
+    ss_pipes_render_frame(st);
+    (void)ss_presenter_put(&st->presenter,desktop,st->pixels,st->render_w,st->render_h);
+    st->input_armed_ms=bk_sys_uptime_ms()+SS_INPUT_GRACE_MS;
     st->program = bk_gui_desktop_register_program(desktop, "ss_pipes", st,
                                                ss_pipes_paint,
                                                ss_pipes_event,
                                                NULL);
     if (!st->program) {
-        bk_sys_free(st);
+        ss_pipes_cleanup(desktop,st);
         return;
     }
 
     g_ss_pipes = st;
 
-    if (!ss_pipes_init_gl(st)) {
-        ss_pipes_cleanup(desktop, st);
-        return;
-    }
-
-    ss_pipes_render_frame(st);
     bk_gui_desktop_invalidate_all(desktop);
     bk_gui_request_paint();
 }
@@ -528,19 +550,29 @@ void ss_pipes_main(gui_desktop_t *desktop) {
 
     if (!target || ss_pipes_is_active()) return;
     ss_pipes_open_from_desktop(target);
-    if (!ss_pipes_is_active()) return;
+    if (!g_ss_pipes) return;
 
     last_request = bk_sys_uptime_ms();
     while (ss_pipes_is_active() && !bk_proc_exit_requested()) {
         uint32_t now = bk_sys_uptime_ms();
         if (ss_frame_due(now, &last_request)) {
+            ss_pipes_state_t *st=g_ss_pipes;
+            if (!st || !st->active) break;
+            if (st->presenter.active) {
+                ss_pipes_render_frame(st);
+                if (st->active && ss_presenter_put(&st->presenter,target,st->pixels,
+                                                   st->render_w,st->render_h)) {
+                    bk_sys_sleep_ms(1U);
+                    continue;
+                }
+            }
             bk_gui_desktop_invalidate_all(target);
             bk_gui_request_paint();
         }
         bk_sys_sleep_ms(5U);
     }
 
-    if (bk_proc_exit_requested() && ss_pipes_is_active())
+    if (g_ss_pipes)
         ss_pipes_cleanup(target, g_ss_pipes);
 }
 

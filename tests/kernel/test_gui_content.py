@@ -11,7 +11,7 @@ functions+=s[s.index('bool gui_window_capture_content('):s.index('bool gui_windo
 # Vision exclusion guards start/end outside the extracted slices.
 functions=functions.replace('#ifndef BLES_VISION_SERVICE\n','').replace('#endif\n','')
 gfx=(root/'gui/gfx.c').read_text()
-functions+='\nstatic uint8_t g_output_depth;\n'+gfx[gfx.index('static void gui_gfx_quantize_output('):gfx.index('static bool gui_gfx_prepare_buffers')]
+functions+='\nstatic uint8_t g_output_depth;\n'+gfx[gfx.index('static inline uint32_t gui_gfx_quantize_palette('):gfx.index('static bool gui_gfx_prepare_buffers')]
 code='#include <stdint.h>\n#include "'+str(root/'gui/color_palette.h')+'"\n'+r'''
 #include <stdint.h>
 #include <stdbool.h>
@@ -23,11 +23,13 @@ code='#include <stdint.h>\n#include "'+str(root/'gui/color_palette.h')+'"\n'+r''
 typedef struct {int x,y,w,h;} gui_rect_t;
 typedef struct {uint32_t *pixels;uint16_t width,height,pitch;gui_rect_t clip;int16_t origin_x,origin_y;uint16_t storage_width,storage_height;} gui_surface_t;
 typedef struct {gui_surface_t surface;bool in_use;uint32_t capacity;} gui_content_staging_slot_t;
-typedef struct {gui_rect_t bounds;bool content_staging_active;gui_rect_t content_staging_rect;int content_staging_slot;uint32_t *content_cache;uint16_t content_cache_width,content_cache_height;bool content_cache_rgb332,content_ready;} gui_window_t;
+typedef struct {gui_rect_t bounds;bool content_staging_active;gui_rect_t content_staging_rect;int content_staging_slot;uint32_t *content_cache;uint16_t content_cache_width,content_cache_height;bool content_cache_rgb332,content_ready,compact_content;gui_surface_t content_staging;uint32_t content_generation;} gui_window_t;
 static gui_content_staging_slot_t g_content_staging_pool[4];
 static int g_content_staging_lock;
 static uint32_t physical=64U*1024U*1024U, last_allocation;
+static size_t heap_size=72U*1024U*1024U;
 static uint32_t mm_physical_top(void){return physical;}
+static size_t mm_heap_size(void){return heap_size;}
 static bool compat_mode_is_low_memory(void){return false;}
 static uint32_t kspin_lock_irqsave(int *p){(void)p;return 0;}
 static void kspin_unlock_irqrestore(int *p,uint32_t f){(void)p;(void)f;}
@@ -74,7 +76,16 @@ int main(void){
  content_staging_release_slot(slot);uint32_t *original=view.pixels;
  gui_rect_t smaller={200,90,2,2};slot=content_staging_acquire(&canvas,&view,&smaller);
  assert(view.pixels==original&&view.pitch==2&&view.origin_x==200&&view.origin_y==90);
- content_staging_release_slot(slot);physical=256U*1024U*1024U;
+ content_staging_release_slot(slot);physical=192U*1024U*1024U;heap_size=48U*1024U*1024U;
+ int first=content_staging_acquire(&canvas,&view,&region);
+ int second=content_staging_acquire(&canvas,&view,&region);
+ assert(first==0&&second==1);
+ assert(content_staging_acquire(&canvas,&unavailable,&region)==-1);
+ content_staging_release_slot(first);
+ assert(content_staging_acquire(&canvas,&view,&region)==first);
+ content_staging_release_slot(first);content_staging_release_slot(second);
+ physical=256U*1024U*1024U;heap_size=72U*1024U*1024U;
+ assert(content_staging_slot_limit()==4U);
  slot=content_staging_acquire(&canvas,&view,&region);memcpy(view.pixels,colors,sizeof(colors));
  assert(gui_window_capture_content(&w,&view)&&!w.content_cache_rgb332);
  assert(!memcmp(w.content_cache,colors,sizeof(colors)));

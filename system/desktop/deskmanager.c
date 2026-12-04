@@ -390,12 +390,19 @@ static void desk_open_trash(gui_desktop_t *desktop) {
     (void)bk_file_mkdir(BK_TRASH_FILES);
     (void)program_execute_path_async_arg(desktop,"/SYSTEM/PROGRAMS/FILE.BEX",BK_TRASH_FILES);
 }
+static bool desk_is_lan_shortcut(const char *path) {
+    uint32_t n=0;if(!path)return false;while(path[n])n++;
+    return n>=4 && path[n-4]=='.' && (path[n-3]=='L' || path[n-3]=='l') &&
+           (path[n-2]=='A' || path[n-2]=='a') && (path[n-1]=='N' || path[n-1]=='n');
+}
 
 static void desk_open_icon(gui_desktop_t *desktop, desk_icon_t *icon) {
     if (icon->path[0]) {
         vfs_dir_entry_t info;
         if (bk_file_stat(icon->path,&info) && info.type == VFS_NODE_DIR)
             (void)program_execute_path_async_arg(desktop,"/SYSTEM/PROGRAMS/FILE.BEX",icon->path);
+        else if(desk_is_lan_shortcut(icon->path))
+            (void)program_execute_path_async_arg(desktop,"/SYSTEM/PROGRAMS/NETWORK_NEIGHBORHOOD.BEX",icon->path);
         else (void)bk_app_launch(icon->path,NULL);
     } else if (icon->open) icon->open(desktop);
 }
@@ -439,6 +446,9 @@ static void desk_open_editor_app(gui_desktop_t *desktop) {
 static void desk_open_netsurf_app(gui_desktop_t *desktop) {
     char path[260];bk_browser_default_path(path,sizeof(path));
     (void)program_execute_path_async(desktop,path);
+}
+static void desk_open_network_app(gui_desktop_t *desktop) {
+    (void)program_execute_path_async(desktop,"/SYSTEM/PROGRAMS/NETWORK_NEIGHBORHOOD.BEX");
 }
 
 static void desk_open_font_app(gui_desktop_t *desktop) {
@@ -1372,6 +1382,7 @@ static const desk_graphics_alias_t g_desk_graphics_aliases[] = {
     {"/ICONS/CALC.BMP",      "Calculator"},
     {"/ICONS/MIDAMP.BMP",    "MediaAudio"},
     {"/ICONS/NETSCAPE.BMP",  "Globe"},
+    {"/ICONS/NETWORK.BMP",   "Network"},
     {"/ICONS/PROCESOS.BMP",  "Taskman100"},
     {"/ICONS/MONITOR.BMP",   "DisplaySettings"},
     {"/ICONS/DISPLAY.BMP",   "DisplaySettings"},
@@ -1482,40 +1493,33 @@ void program_draw_icon_pixels(gui_surface_t *surface, int x, int y,
                               const uint32_t *pixels,
                               uint16_t width, uint16_t height) {
     gui_rect_t visible;
-    gui_rect_t image;
-    int start_x, start_y, end_x, end_y;
+    gui_rect_t storage;
 
     if (!surface || !surface->pixels || !pixels) return;
-    image = (gui_rect_t){x, y, width, height};
-    if (!gui_rect_intersect(image, gui_gfx_get_clip(surface), &visible))
+    storage = (gui_rect_t){
+        surface->origin_x, surface->origin_y,
+        surface->storage_width ? surface->storage_width : surface->width,
+        surface->storage_height ? surface->storage_height : surface->height
+    };
+    if (!gui_rect_intersect((gui_rect_t){x, y, width, height},
+                            gui_gfx_get_clip(surface), &visible) ||
+        !gui_rect_intersect(visible, storage, &visible))
         return;
-    start_x = visible.x - x;
-    start_y = visible.y - y;
-    end_x = start_x + visible.w;
-    end_y = start_y + visible.h;
 
-    /* El escritorio se repinta con un clip pequeño. Antes se recorría el BMP
-     * completo (hasta 800x600) para cada movimiento del cursor aunque casi
-     * todos los píxeles fueran descartados por gui_gfx_point_visible(). */
-    for (int py = start_y; py < end_y; py++) {
-        for (int px = start_x; px < end_x; px++) {
-            uint32_t color = pixels[(uint32_t)py * width + px];
+    /* Compact window buffers use desktop coordinates for the clip and a
+     * separate origin for pixel storage. */
+    for (int dy = visible.y; dy < visible.y + visible.h; dy++) {
+        const uint32_t *source = pixels + (uint32_t)(dy - y) * width + (visible.x - x);
+        uint32_t *destination = surface->pixels +
+            (uint32_t)(dy - surface->origin_y) * surface->pitch +
+            (visible.x - surface->origin_x);
+        for (int dx = 0; dx < visible.w; dx++) {
+            uint32_t color = source[dx];
             uint8_t alpha = (uint8_t)(color >> 24);
             uint32_t rgb = color & 0x00FFFFFF;
-            int dx = x + px;
-            int dy = y + py;
-            uint32_t *dst;
 
-            if (alpha == 0) continue;
-            if (alpha == 0xFF) {
-                surface->pixels[(uint32_t)dy * surface->pitch +
-                                (uint32_t)dx] = rgb;
-                continue;
-            }
-
-            dst = &surface->pixels[(uint32_t)dy * surface->pitch +
-                                   (uint32_t)dx];
-            *dst = gui_color_blend(*dst, rgb, alpha);
+            if (alpha == 0xFF) destination[dx] = rgb;
+            else if (alpha) destination[dx] = gui_color_blend(destination[dx], rgb, alpha);
         }
     }
 }
@@ -1671,6 +1675,7 @@ static void desk_add_icon(deskmanager_state_t *st,
     else if (open_fn == desk_open_shell_app) icon_path = "/ICONS/SHELL.BMP";
     else if (open_fn == desk_open_editor_app) icon_path = "/ICONS/EDITOR.BMP";
     else if (open_fn == desk_open_netsurf_app) icon_path = "/ICONS/NETSCAPE.BMP";
+    else if (open_fn == desk_open_network_app) icon_path = "/ICONS/NETWORK.BMP";
     else if (open_fn == desk_open_font_app) icon_path = "/ICONS/TEXT.BMP";
     else if (open_fn == desk_open_calculator_app) icon_path = "/ICONS/CALC.BMP";
     else if (open_fn == desk_open_events_app) icon_path = "/ICONS/ABOUT.BMP";
@@ -1722,7 +1727,8 @@ static void desk_find_free_default_slot(const deskmanager_state_t *st,
             bool occupied = false;
             int i;
             for (i = 0; st && i < st->icon_count; i++) {
-                if (st->icons[i].x == x && st->icons[i].y == y) {
+                if (x < st->icons[i].x + DESK_ICON_W && x + DESK_ICON_W > st->icons[i].x &&
+                    y < st->icons[i].y + DESK_ICON_H && y + DESK_ICON_H > st->icons[i].y) {
                     occupied = true;
                     break;
                 }
@@ -1757,6 +1763,9 @@ static void desk_ensure_default_program_icons(deskmanager_state_t *st,
                                      desk_open_editor_app);
     desk_add_default_icon_if_missing(st, desktop, "NetSurf",
                                      desk_open_netsurf_app);
+    vfs_dir_entry_t network_program;
+    if (bk_file_stat("/SYSTEM/PROGRAMS/NETWORK_NEIGHBORHOOD.BEX", &network_program))
+        desk_add_default_icon_if_missing(st, desktop, "Entorno de red", desk_open_network_app);
 }
 
 static void desk_sync_drive_icons(deskmanager_state_t *st,
@@ -1827,8 +1836,8 @@ static void desk_sync_drive_icons(deskmanager_state_t *st,
         desk_add_icon(st,x,y,files[i].name,NULL);
         desk_icon_t *icon=&st->icons[st->icon_count-1];
         snprintf(icon->path,sizeof(icon->path),BK_DESKTOP_FILES "/%s",files[i].name);
-        desk_load_icon_image(icon,files[i].type==VFS_NODE_DIR ?
-            "/ICONS/FOLDER.BMP" : "/ICONS/FILE.BMP");
+        desk_load_icon_image(icon,files[i].type==VFS_NODE_DIR ? "/ICONS/FOLDER.BMP" :
+            desk_is_lan_shortcut(files[i].name) ? "/ICONS/NETWORK.BMP" : "/ICONS/FILE.BMP");
         desk_icon_position(icon,false);
     }
     bk_sys_free(files);
@@ -2295,8 +2304,8 @@ static void desk_resize_window(gui_desktop_t *desktop, int x, int y) {
             old_outline.w != bounds.w || old_outline.h != bounds.h) {
             desktop->drag_outline_bounds = bounds;
             desktop->drag_outline_visible = true;
-            gui_desktop_invalidate_overlay_rect(desktop, old_outline);
-            gui_desktop_invalidate_overlay_rect(desktop, bounds);
+            gui_desktop_invalidate_outline(desktop, old_outline);
+            gui_desktop_invalidate_outline(desktop, bounds);
             (void)bk_system_sound_event_play(BK_SYSTEM_SOUND_WINDOW_RESIZE);
         }
         return;
@@ -2338,7 +2347,6 @@ static void deskmanager_paint(gui_program_t *program,
         return;
 
     /* BLESKERNOS_SVGA3D_FRAME_BEGIN */
-    gui_gpu_compositor_begin_frame(desktop, surface);
     /* BLESKERNOS_SVGA3D_FRAME_END */
     if (st && !st->setup_only) desk_sync_drive_icons(st, desktop, false);
 
@@ -2353,13 +2361,23 @@ static void deskmanager_paint(gui_program_t *program,
             program->staging_overlays[program->staging_overlay_count++] = desk_context_menu_rect(&st->context_menu);
         if (st->desktop_menu.open && program->staging_overlay_count < 12U)
             program->staging_overlays[program->staging_overlay_count++] = desk_context_menu_rect(&st->desktop_menu);
-        for (uint32_t i=1;i<program->staging_overlay_count;i++) {
-            gui_rect_t r=program->staging_overlays[i];
-            int left=screen.x<r.x ? screen.x : r.x;
-            int top=screen.y<r.y ? screen.y : r.y;
-            int right=screen.x+screen.w>r.x+r.w ? screen.x+screen.w : r.x+r.w;
-            int bottom=screen.y+screen.h>r.y+r.h ? screen.y+screen.h : r.y+r.h;
-            screen=(gui_rect_t){left,top,right-left,bottom-top};
+        /* Unchanged popup geometry already exists in both shell buffers.
+         * Expand only for new/moved/removed popups, including asynchronous
+         * changes that occurred after the original damage was queued. */
+        for(uint32_t pass=0;pass<2U;pass++) {
+            const gui_rect_t *current=pass?program->paint_overlays:program->staging_overlays;
+            const gui_rect_t *other=pass?program->staging_overlays:program->paint_overlays;
+            uint32_t count=pass?program->paint_overlay_count:program->staging_overlay_count;
+            uint32_t other_count=pass?program->staging_overlay_count:program->paint_overlay_count;
+            if(count>12U)count=12U;
+            if(other_count>12U)other_count=12U;
+            for(uint32_t i=1;i<count;i++) {
+                gui_rect_t r=current[i];bool retained=false;
+                for(uint32_t j=1;j<other_count;j++)
+                    if(r.x==other[j].x && r.y==other[j].y && r.w==other[j].w && r.h==other[j].h)
+                        {retained=true;break;}
+                if(!retained)screen=gui_rect_union(screen,r);
+            }
         }
         if (!gui_rect_intersect(full_screen,screen,&screen)) return;
         gui_gfx_set_clip(surface,screen);
@@ -2386,7 +2404,6 @@ static void deskmanager_paint(gui_program_t *program,
     }
 
     /* BLESKERNOS_SVGA3D_BACKGROUND_BEGIN */
-    gui_gpu_compositor_capture_background(surface);
     /* BLESKERNOS_SVGA3D_BACKGROUND_END */
 #ifndef BLES_VISION_SERVICE
     deskmanager_paint_windows(desktop, surface, screen);
@@ -2749,7 +2766,7 @@ static bool deskmanager_handle_event(gui_program_t *program,
         desktop->drag_icon_ghost=false;
                         desktop->drag_outline_bounds = hit->bounds;
                         desktop->drag_outline_visible = true;
-                        gui_desktop_invalidate_overlay_rect(desktop, hit->bounds);
+                        gui_desktop_invalidate_outline(desktop, hit->bounds);
                     }
                     return true;
                 }
@@ -2761,8 +2778,7 @@ static bool deskmanager_handle_event(gui_program_t *program,
         desktop->drag_icon_ghost=false;
                         desktop->drag_outline_bounds = hit->bounds;
                         desktop->drag_outline_visible = true;
-                        gui_desktop_invalidate_overlay_rect(desktop,
-                                                            hit->bounds);
+                        gui_desktop_invalidate_outline(desktop,hit->bounds);
                     }
                 }
             } else if (button != GUI_WINDOW_BUTTON_NONE ||
@@ -2947,16 +2963,19 @@ static bool deskmanager_handle_event(gui_program_t *program,
                     new_outline.y != old_outline.y) {
                     desktop->drag_outline_bounds = new_outline;
                     desktop->drag_outline_visible = true;
-                    gui_desktop_invalidate_overlay_rect(desktop, old_outline);
-                    gui_desktop_invalidate_overlay_rect(desktop, new_outline);
+                    gui_desktop_invalidate_outline(desktop, old_outline);
+                    gui_desktop_invalidate_outline(desktop, new_outline);
                 }
             } else {
-                desktop->drag_window->bounds.x =
-                    event->x - desktop->drag_off_x;
-                desktop->drag_window->bounds.y =
-                    event->y - desktop->drag_off_y;
-                desktop->drag_window->mode_restore_valid = false;
-                desktop->drag_window->dirty = true;
+                gui_window_t *moving=desktop->drag_window;
+                gui_rect_t next=moving->bounds;
+                next.x=event->x-desktop->drag_off_x;
+                next.y=event->y-desktop->drag_off_y;
+                if(!gui_compositor_move_window_2d(desktop,moving,next)) {
+                    moving->bounds=next;
+                    moving->mode_restore_valid=false;
+                    moving->dirty=true;
+                }
             }
             /* Window movement consumes this pointer motion.  Forwarding it
                again to every widget/client caused extra Ring-3 upcalls and
@@ -3095,6 +3114,8 @@ void deskmanager_install(gui_desktop_t *desktop) {
                 } else if (kstrcmp(line, "netsurf") == 0 ||
                            kstrcmp(line, "browser") == 0) {
                     open_fn = desk_open_netsurf_app;
+                } else if (kstrcmp(line, "network") == 0) {
+                    open_fn = desk_open_network_app;
                 } else if (kstrcmp(line, "font") == 0) {
                     open_fn = desk_open_font_app;
                 } else if (kstrcmp(line, "calculator") == 0) {

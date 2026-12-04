@@ -3,8 +3,8 @@
  * Register/descriptor semantics studied in Linux v6.12 ohci.h/ohci-q.c.
  * No Linux source copied. One serialized ED/TD arena per controller; guarded
  * DMA32, synchronous control/bulk and a real periodic interrupt schedule.
- * Root-connected low/full-speed HID, printers and CDC-ECM; no isochronous,
- * OHCI mass-storage boot path or downstream hubs in this implementation.
+ * Root-connected low/full-speed HID, printers, CDC-ECM and BOT storage
+ * through usb_host_publish; no isochronous or downstream hubs.
  */
 #include "../../include/usb_ohci.h"
 #include "../../include/usb_core.h"

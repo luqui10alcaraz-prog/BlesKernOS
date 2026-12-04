@@ -90,6 +90,11 @@ bool bk_perf_snapshot(bk_perf_snapshot_t *snapshot, bool reset_interval) {
     (void)reset_interval; if (!snapshot) return false;
     kmemset(snapshot, 0, sizeof(*snapshot)); return true;
 }
+int bk_perf_benchmark_detailed(bk_perf_benchmark_detail_t *result, uint32_t size) {
+    (void)result; (void)size;
+    return 1; /* x86 timing/presentation workloads are not implemented on ARM. */
+}
+
 int bk_perf_benchmark(bk_perf_benchmark_t *result) {
     if (result) kmemset(result, 0, sizeof(*result)); return -1;
 }

@@ -1688,7 +1688,8 @@ static bool vmware_svga3d_driver_init(void) {
         svga3d_upload_surface_region,
         svga3d_depth_upload,
         svga3d_depth_download,
-        svga3d_upload_mip
+        svga3d_upload_mip,
+        NULL,NULL,NULL,NULL
     };
     if (!gfx3d_register_driver(&ops)) return false;
     kprintf("[SVGA3D.DVR] extension 3D registrada; activacion por capacidades\n");

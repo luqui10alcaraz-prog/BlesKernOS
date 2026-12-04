@@ -1,0 +1,104 @@
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -95,6 +95,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(module);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ WINE_DECLARE_DEBUG_CHANNEL(syscall);
+ 
+ #if defined __i386__ || defined __x86_64__
+@@ -1908,14 +1909,26 @@
+ static void start_main_thread(void)
+ {
+     TEB *teb = virtual_alloc_first_teb();
++    LARGE_INTEGER connect_start, connect_end;
++    BOOL trace_startup;
+ 
+     signal_init_threading();
+     dbg_init();
++    trace_startup = TRACE_ON(wine_startup);
++    if (trace_startup) NtQueryPerformanceCounter( &connect_start, NULL );
+     startup_info_size = server_init_process();
+     virtual_map_user_shared_data();
++    if (trace_startup)
++    {
++        NtQueryPerformanceCounter( &connect_end, NULL );
++        TRACE_(wine_startup)( "loader server connection and shared data took %lld ms for %s\n",
++                             (long long)((connect_end.QuadPart - connect_start.QuadPart) / 10000),
++                             debugstr_a( main_argc > 1 ? main_argv[1] : NULL ));
++    }
+     init_cpu_info();
+     init_files();
+     init_startup_info();
++    TRACE_(wine_startup)( "loader startup parameters ready\n" );
+     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
+     set_load_order_app_name( main_wargv[0] );
+     init_thread_stack( teb, 0, 0, 0 );
+@@ -1923,6 +1936,7 @@
+     load_ntdll();
+     load_wow64_ntdll( main_image_info.Machine );
+     load_apiset_dll();
++    TRACE_(wine_startup)( "loader ntdll and ApiSet ready\n" );
+     server_init_process_done();
+ }
+ 
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -83,6 +83,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(server);
+ WINE_DECLARE_DEBUG_CHANNEL(syscall);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ 
+ #ifndef MSG_CMSG_CLOEXEC
+ #define MSG_CMSG_CLOEXEC 0
+@@ -1765,6 +1766,7 @@
+     SERVER_END_REQ;
+ 
+     assert( !status );
++    TRACE_(wine_startup)( "loader server process registration complete\n" );
+     signal_start_thread( main_image_info.TransferAddress, peb, suspend, NtCurrentTeb() );
+ }
+ 
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -63,6 +63,7 @@
+ #include "error.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(environ);
++WINE_DECLARE_DEBUG_CHANNEL(wine_startup);
+ 
+ PEB *peb = NULL;
+ WOW_PEB *wow_peb = NULL;
+@@ -1909,13 +1910,17 @@
+ 
+     /* store the initial PATH value */
+     path = get_env_var( env, env_pos, pathW, 4 );
++    TRACE_(wine_startup)( "loader initial registry environment begin\n" );
+     add_dynamic_environment( &env, &env_pos, &env_size );
+     add_registry_environment( &env, &env_pos, &env_size );
++    TRACE_(wine_startup)( "loader initial registry environment ready\n" );
+     bootstrap = get_env_var( env, env_pos, bootstrapW, ARRAY_SIZE(bootstrapW) );
+     set_env_var( &env, &env_pos, &env_size, bootstrapW, ARRAY_SIZE(bootstrapW), valueW );
+     is_prefix_bootstrap = TRUE;
+     env[env_pos] = 0;
++    TRACE_(wine_startup)( "loader wait for WineBoot begin\n" );
+     run_wineboot( env, env_pos );
++    TRACE_(wine_startup)( "loader wait for WineBoot end\n" );
+ 
+     /* reload environment now that wineboot has run */
+     set_env_var( &env, &env_pos, &env_size, pathW, 4, path );  /* reset PATH */
+@@ -1924,10 +1929,12 @@
+     is_prefix_bootstrap = !!bootstrap;
+     free( bootstrap );
+     add_registry_environment( &env, &env_pos, &env_size );
++    TRACE_(wine_startup)( "loader final registry environment ready\n" );
+     env[env_pos++] = 0;
+ 
+     get_full_path( main_argv[1], curdir, &nt_name );
+     status = load_main_exe( &nt_name, 0, module );
++    TRACE_(wine_startup)( "loader initial image status %#x\n", status );
+     /* fail only if the file contained an explicit path */
+     if (status == STATUS_DLL_NOT_FOUND &&
+         (strpbrk( main_argv[1], "/\\" ) || (main_argv[1][0] && main_argv[1][1] == ':')))

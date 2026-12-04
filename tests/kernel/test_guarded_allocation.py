@@ -4,7 +4,7 @@ import subprocess,tempfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[2]
 source=(ROOT/'kernel/mm/memory.c').read_text()
-body=source[source.index('void *mm_alloc_guarded_stack('):source.index('/* Forked identity-addressed ELF/stack views')]
+body=source[source.index('static void *mm_alloc_guarded_impl('):source.index('/* Forked identity-addressed ELF/stack views')]
 harness=r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -14,6 +14,7 @@ harness=r'''
 #include <stdio.h>
 #define PAGING_PAGE_SIZE 4096U
 #define MM_SUBSYSTEM_PROCESS 4
+#define kprintf(...) ((void)0)
 static unsigned live,calls,fail_call;
 static bool fail_alloc;
 static void *kmalloc(size_t size) {
@@ -40,6 +41,13 @@ int main(void) {
            whose unused entries must be zero even when they aren't user stacks. */
         for(unsigned i=0;i<size;i++)assert(!buffer[i]);
         memset(buffer,0xEF,size);mm_free_guarded_stack(allocation,buffer,size);assert(!live);
+    }
+    {
+        void *allocation=NULL;uint32_t size=0;
+        unsigned char *buffer=mm_alloc_guarded_storage(5000,&allocation,&size);
+        assert(buffer && allocation && size==8192 && !((uintptr_t)buffer&4095));
+        for(unsigned i=0;i<size;i++)assert(!buffer[i]);
+        mm_free_guarded_stack(allocation,buffer,size);assert(!live);
     }
     for(unsigned failure=1;failure<=3;failure++) {
         calls=0;fail_call=failure;void *allocation=(void *)1;uint32_t size=1;

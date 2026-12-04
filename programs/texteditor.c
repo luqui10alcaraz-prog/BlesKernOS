@@ -823,6 +823,9 @@ static void editor_main(void *argument) {
         (void)bk_about_attach(st->window, st->desktop, &(bk_about_info_t){
             "@H4968BF98", "@H1C1E4EC2", "@H6F966C44",
             "@H7A28E1E5", "/ICONS/EDITOR.BMP"});
+        system_memory_info_t memory;
+        if (bk_sys_memory_info(&memory) && memory.total_bytes > 16U * 1024U * 1024U)
+            bk_gui_window_set_compact_content(st->window, true);
         bk_gui_set_window_content(st->window, editor_content, st);
         bk_gui_set_window_event_handler(st->window, editor_event, st);
         bk_gui_set_window_min_size(st->window, 320, 160);

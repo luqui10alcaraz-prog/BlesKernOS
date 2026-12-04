@@ -3235,7 +3235,7 @@ static bool vg_register(void){static const gfx3d_driver_ops_t ops={
     vg_probe,vg_reset,vg_surface_create,vg_surface_destroy,vg_surface_upload,
     vg_surface_download,vg_surface_clear,vg_composite,vg_surface_present,vg_begin,vg_draw,
     vg_end,vg_wait,vg_selftest,vg_surface_upload_region,vg_depth_upload,
-    vg_depth_download,vg_surface_upload_mip,vg_raw_call};uint32_t fence=0U;
+    vg_depth_download,vg_surface_upload_mip,vg_raw_call,NULL,NULL,NULL};uint32_t fence=0U;
     if(!gfx3d_register_driver(&ops))return false;
     if(g_virtio.virgl_commands_ready){
         if(!vg_selftest(&fence)||!vg_extended_selftest()||!vg_vbo_lifetime_test()){

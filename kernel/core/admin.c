@@ -6,6 +6,7 @@
 #include "../include/smp.h"
 #include "../include/usercopy.h"
 #include "../include/wine_policy.h"
+#include "../include/vfs_remote.h"
 #define ADMIN_CONFIG "/SYSTEM/USER/CONFIG/STARTUP.INI"
 #define EVENT_LOG "/SYSTEM/LOGS/EVENTS.LOG"
 static kspinlock_t lock = KSPINLOCK_INITIALIZER;
@@ -135,6 +136,15 @@ bool admin_enabled(uint32_t id) {
     if (!id || id > entry_count)
         return false;
     return entries[id - 1].enabled != 0;
+}
+bool admin_is_vfs_provider(uint32_t pid) {
+    if(!pid)return false;
+    bool found=false;uint32_t f=kspin_lock_irqsave(&lock);
+    for(uint32_t i=0;i<entry_count;i++)
+        if(entries[i].pid==pid && entries[i].service &&
+           (entries[i].state==BK_SERVICE_STARTING || entries[i].state==BK_SERVICE_RUNNING) &&
+           !kstrcmp(entries[i].path,BK_VFS_PROVIDER_PATH)) {found=true;break;}
+    kspin_unlock_irqrestore(&lock,f);return found;
 }
 void admin_adopt(uint32_t id, uint32_t pid) {
     if (!id || id > entry_count)
@@ -430,16 +440,35 @@ static bool ipv4(const char *s, uint8_t out[4]) {
     }
     return true;
 }
-bool bk_network_profile_apply(uint32_t profile, bool dhcp, const char *ip, const char *mask,
-                              const char *gateway, const char *dns) {
+static bool network_profile_apply_core(uint32_t profile, bool dhcp, const char *ip, const char *mask,
+                                       const char *gateway, const char *dns, const char *dns_secondary,
+                                       bool configure_now, bool enabled) {
     if (profile > 2U)
         return false;
     char a[4][32];
     const char *p[] = {ip, mask, gateway, dns};
     uint8_t bytes[4][4];
     for (unsigned i = 0; i < 4; i++) {
-        if (!copy_string_from_user(a[i], 32, p[i]) || !ipv4(a[i], bytes[i]))
+        if (!copy_string_from_user(a[i], 32, p[i]))
             return false;
+        if (!ipv4(a[i], bytes[i])) {
+            if (!dhcp)
+                return false;
+            /* DHCP ignores these fields. Keep the saved profile parseable even
+             * when the user left a manual field empty or incomplete. */
+            kstrncpy(a[i], "0.0.0.0", sizeof(a[i]));
+            kmemset(bytes[i], 0, sizeof(bytes[i]));
+        }
+    }
+    char secondary_text[32]="0.0.0.0";
+    uint8_t secondary[4]={0,0,0,0};
+    if (dns_secondary) {
+        if (!copy_string_from_user(secondary_text,sizeof(secondary_text),dns_secondary)) return false;
+        if (!ipv4(secondary_text,secondary)) {
+            if (!dhcp) return false;
+            kstrncpy(secondary_text,"0.0.0.0",sizeof(secondary_text));
+            kmemset(secondary,0,sizeof(secondary));
+        }
     }
     /* Reject non-contiguous masks. */
     uint32_t m = ((uint32_t)bytes[1][0] << 24) | ((uint32_t)bytes[1][1] << 16) |
@@ -447,11 +476,16 @@ bool bk_network_profile_apply(uint32_t profile, bool dhcp, const char *ip, const
     uint32_t inv = ~m;
     if (!dhcp && (!m || (inv & (inv + 1U))))
         return false;
-    bool ok = dhcp ? network_dhcp(5000) : network_configure(bytes[0], bytes[1], bytes[2], bytes[3]);
+    bool ok = !configure_now ||
+              (dhcp ? network_dhcp(5000) : network_configure(bytes[0], bytes[1], bytes[2], bytes[3]));
+    if (ok && configure_now && !dhcp) {
+        bool applied=network_set_secondary_dns(secondary);
+        if (!applied && (secondary[0]|secondary[1]|secondary[2]|secondary[3])) ok=false;
+    }
     if (ok) {
         char data[256];
-        int n = snprintf(data, sizeof(data), "dhcp=%u\nip=%s\nmask=%s\ngateway=%s\ndns=%s\n",
-                         !!dhcp, a[0], a[1], a[2], a[3]);
+        int n = snprintf(data, sizeof(data), "enabled=%u\ndhcp=%u\nip=%s\nmask=%s\ngateway=%s\ndns=%s\ndns2=%s\n",
+                         enabled, dhcp, a[0], a[1], a[2], a[3], secondary_text);
         char profile_path[96];
         snprintf(profile_path, sizeof(profile_path), "/SYSTEM/USER/CONFIG/NETWORK%u.INI",
                  profile + 1);
@@ -467,6 +501,21 @@ bool bk_network_profile_apply(uint32_t profile, bool dhcp, const char *ip, const
                ok ? "Perfil aplicado y guardado" : "No se pudo aplicar o guardar el perfil",
                task_current_process_id());
     return ok;
+}
+bool bk_network_profile_apply(uint32_t profile, bool dhcp, const char *ip, const char *mask,
+                              const char *gateway, const char *dns) {
+    return network_profile_apply_core(profile,dhcp,ip,mask,gateway,dns,NULL,true,true);
+}
+bool bk_network_profile_apply_v2(uint32_t profile, bool dhcp, const char *ip, const char *mask,
+                                 const char *gateway, const char *dns, const char *dns_secondary) {
+    if (!dns_secondary) return false;
+    return network_profile_apply_core(profile,dhcp,ip,mask,gateway,dns,dns_secondary,true,true);
+}
+bool bk_network_profile_install(bool enabled, bool dhcp, const char *ip, const char *mask,
+                                const char *gateway, const char *dns, const char *dns_secondary) {
+    if (!dns_secondary) return false;
+    return network_profile_apply_core(0U, dhcp || !enabled, ip, mask, gateway, dns,
+                                      dns_secondary, false, enabled);
 }
 static void load_config(void) {
     void *raw = NULL;
@@ -551,6 +600,44 @@ static void load_config(void) {
             admin_fail(i + 1, "SERVICE_INVALID_DEPENDENCIES");
         }
     }
+}
+/* Install the service without reserving an ID that may already be used by an
+ * existing STARTUP.INI. An existing entry (including a disabled one) wins. */
+static void register_lan_service_entry(const char *path,const char *name,
+                                       const char *description,bool enabled) {
+    vfs_dir_entry_t file;
+    if (!vfs_stat(path, &file)) return;
+    for (uint32_t i=0; i<entry_count; i++)
+        if (!kstrcmp(entries[i].path, path)) return;
+    uint32_t slot=entry_count;
+    for (uint32_t i=3; i<entry_count; i++)
+        if (!entries[i].name[0]) { slot=i; break; }
+    if (slot>=BK_ADMIN_MAX) {
+        admin_emit(BK_EVENT_SERVICE, BK_EVENT_WARNING, "LAN_REGISTRY_FULL",
+                   "No hay espacio para el servicio LAN", 0);
+        return;
+    }
+    bk_startup_info_t previous=entries[slot];
+    kmemset(&entries[slot], 0, sizeof(entries[slot]));
+    builtin(slot, name, description, path, false);
+    entries[slot].enabled=enabled;
+    entries[slot].phase=BK_PHASE_DESKTOP;
+    entries[slot].order=20;
+    if (slot==entry_count) entry_count++;
+    if (!persist()) {
+        entries[slot]=previous;
+        if (slot+1U==entry_count && !previous.id) entry_count--;
+        admin_emit(BK_EVENT_SERVICE, BK_EVENT_ERROR, "LAN_REGISTRY_FAILED",
+                   "No se pudo guardar el servicio LAN", 0);
+    }
+}
+static void register_lan_service(void) {
+    register_lan_service_entry("/SYSTEM/SERVICES/LAND.BEX","LAN Discovery",
+                               "Descubrimiento de equipos de la red local",true);
+    register_lan_service_entry("/SYSTEM/SERVICES/LANFILES.BEX","LAN Files",
+                               "Recursos compartidos de la red local",false);
+    register_lan_service_entry(BK_VFS_PROVIDER_PATH,"LAN Mount",
+                               "Proveedor de unidades de red",false);
 }
 static void save_events(bool exported) {
     uint32_t used = 0, last = 0;
@@ -707,6 +794,7 @@ void admin_storage_ready(void) {
     vfs_mkdir("/SYSTEM/LOGS");
     load_config();
     storage = true;
+    register_lan_service();
     if (task_create_kernel("system-admin", worker, NULL) < 0)
         admin_emit(5, 2, "ADMIN_WORKER_FAILED", "No se pudo iniciar el administrador", 0);
 }
@@ -729,7 +817,9 @@ uint32_t bk_proc_priority(uint32_t pid, uint32_t level) {
     return task_process_priority(pid, level);
 }
 
-static bool read_network(const char *path, bk_network_profile_t *out) {
+static bool read_network(const char *path, bk_network_profile_t *out, char secondary[32],
+                         bool *enabled) {
+    if (enabled) *enabled = true;
     void *raw = NULL;
     uint32_t size = 0;
     if (!vfs_read_all(path, &raw, &size) || !raw)
@@ -739,6 +829,7 @@ static bool read_network(const char *path, bk_network_profile_t *out) {
         return false;
     }
     kmemset(out, 0, sizeof(*out));
+    text(secondary,32,"0.0.0.0");
     uint32_t pos = 0, seen = 0;
     while (pos < size) {
         char line[96];
@@ -756,7 +847,9 @@ static bool read_network(const char *path, bk_network_profile_t *out) {
         if (!*eq)
             continue;
         *eq++ = 0;
-        if (!kstrcmp(line, "dhcp")) {
+        if (!kstrcmp(line, "enabled")) {
+            if (enabled && !kstrcmp(eq, "0")) *enabled = false;
+        } else if (!kstrcmp(line, "dhcp")) {
             out->dhcp = eq[0] == '1';
             seen |= 1;
         } else if (!kstrcmp(line, "ip")) {
@@ -771,12 +864,14 @@ static bool read_network(const char *path, bk_network_profile_t *out) {
         } else if (!kstrcmp(line, "dns")) {
             text(out->dns, 32, eq);
             seen |= 16;
+        } else if (!kstrcmp(line, "dns2")) {
+            text(secondary,32,eq);
         }
     }
     kfree(raw);
     uint8_t bytes[4];
     return seen == 31 && ipv4(out->ip, bytes) && ipv4(out->mask, bytes) &&
-           ipv4(out->gateway, bytes) && ipv4(out->dns, bytes);
+           ipv4(out->gateway, bytes) && ipv4(out->dns, bytes) && ipv4(secondary,bytes);
 }
 bool bk_network_profile_get(uint32_t index, bk_network_profile_t *out) {
     if (index > 2)
@@ -784,18 +879,31 @@ bool bk_network_profile_get(uint32_t index, bk_network_profile_t *out) {
     char path[96];
     snprintf(path, sizeof(path), "/SYSTEM/USER/CONFIG/NETWORK%u.INI", index + 1);
     bk_network_profile_t profile;
-    return read_network(path, &profile) && copy_to_user(out, &profile, sizeof(profile));
+    char secondary[32];
+    return read_network(path, &profile,secondary,NULL) && copy_to_user(out, &profile, sizeof(profile));
 }
-bool admin_network_restore(void) {
+bool bk_network_profile_get_v2(uint32_t index, bk_network_profile_v2_t *out) {
+    if (index>2 || !out) return false;
+    char path[96]; bk_network_profile_v2_t profile;
+    snprintf(path,sizeof(path),"/SYSTEM/USER/CONFIG/NETWORK%u.INI",index+1);
+    return read_network(path,&profile.primary,profile.dns_secondary,NULL) &&
+           copy_to_user(out,&profile,sizeof(profile));
+}
+bool admin_network_restore(bool *enabled) {
     bk_network_profile_t p;
-    if (!read_network("/SYSTEM/USER/CONFIG/NETWORK.INI", &p))
+    char secondary_text[32];
+    if (!read_network("/SYSTEM/USER/CONFIG/NETWORK.INI", &p,secondary_text,enabled))
         return false;
-    if (p.dhcp)
+    if (!*enabled || p.dhcp)
         return false;
-    uint8_t a[4], m[4], g[4], d[4];
-    if (!ipv4(p.ip, a) || !ipv4(p.mask, m) || !ipv4(p.gateway, g) || !ipv4(p.dns, d))
+    uint8_t a[4], m[4], g[4], d[4], secondary[4];
+    if (!ipv4(p.ip, a) || !ipv4(p.mask, m) || !ipv4(p.gateway, g) || !ipv4(p.dns, d) || !ipv4(secondary_text,secondary))
         return false;
     bool ok = network_configure(a, m, g, d);
+    if (ok) {
+        bool applied=network_set_secondary_dns(secondary);
+        if (!applied && (secondary[0]|secondary[1]|secondary[2]|secondary[3])) ok=false;
+    }
     admin_emit(4, ok ? 0 : 2, "PROFILE_RESTORE",
                ok ? "Perfil IP fijo restaurado" : "Fallo al restaurar perfil IP fijo", 0);
     return ok;

@@ -12,7 +12,7 @@ code=r'''
 typedef struct {int x,y,w,h;} gui_rect_t;
 typedef struct {uint32_t *pixels;int width,height,pitch;gui_rect_t clip;int origin_x,origin_y,storage_width,storage_height;} gui_surface_t;
 typedef struct {uint32_t *pixels;int width,height;} gui_image_t;
-static __attribute__((unused)) bool gui_rect_intersect(gui_rect_t a,gui_rect_t b,gui_rect_t*out){int x=a.x>b.x?a.x:b.x,y=a.y>b.y?a.y:b.y,r=a.x+a.w<b.x+b.w?a.x+a.w:b.x+b.w,t=a.y+a.h<b.y+b.h?a.y+a.h:b.y+b.h;*out=(gui_rect_t){x,y,r-x,t-y};return r>x&&t>y;}
+static bool gui_rect_intersect(gui_rect_t a,gui_rect_t b,gui_rect_t*out){int x=a.x>b.x?a.x:b.x,y=a.y>b.y?a.y:b.y,r=a.x+a.w<b.x+b.w?a.x+a.w:b.x+b.w,t=a.y+a.h<b.y+b.h?a.y+a.h:b.y+b.h;*out=(gui_rect_t){x,y,r-x,t-y};return r>x&&t>y;}
 #include "programs/imageviewer_render.h"
 static uint32_t seed=41;
 static int pick(int n){seed=seed*1664525U+1013904223U;return (seed>>8)%n;}
@@ -39,5 +39,5 @@ int main(void){
 '''
 with tempfile.TemporaryDirectory() as tmp:
  p=Path(tmp);(p/'test.c').write_text(code)
- subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-pie','-no-pie','-I'+str(root),'-idirafter',str(root/'sdk/include'),str(root/'sdk/lbs/image_raster.c'),str(p/'test.c'),'-o',str(p/'test')],check=True)
+ subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-pie','-no-pie','-I'+str(root),str(p/'test.c'),'-o',str(p/'test')],check=True)
  subprocess.run([str(p/'test')],check=True)

@@ -65,6 +65,16 @@ static char compat_lower(char c) {
     return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
 }
 
+static uint32_t compat_task_limit_for_top(uint32_t physical_top) {
+#if BLESK_WINE_LOW_RAM_EXPERIMENT
+    /* Only explicit disposable builds may exceed the normal task cap on
+     * near-64 and near-128 MiB E820 maps. This does not admit production Wine. */
+    if (physical_top >= BK_MIB(56) && physical_top < BK_MIB(72)) return TASK_MAX;
+    if (physical_top >= BK_MIB(112) && physical_top < BK_MIB(128)) return TASK_MAX;
+#endif
+    return physical_top < BK_MIB(128) ? 32U : TASK_MAX;
+}
+
 static bool compat_name_contains(const char *name, const char *needle) {
     if (!name || !needle || !*needle) return false;
     for (; *name; name++) {
@@ -82,10 +92,11 @@ static bool compat_name_contains(const char *name, const char *needle) {
 void compat_mode_init(void) {
     compat_detect_cpu();
     g_physical_top = mm_physical_top();
-    /* Low-memory boot profiles were retired. Wine's services need more than
-     * 32 concurrent tasks, but retain that ceiling below 128 MiB. */
-    g_profile = BK_MEMORY_PROFILE_NORMAL;
-    g_task_limit = g_physical_top < BK_MIB(128) ? 32U : TASK_MAX;
+    /* Select the existing emergency profiles only for genuinely small RAM.
+     * A PIII with enough memory retains its normal desktop and 3D drivers. */
+    g_profile = g_physical_top < BK_MIB(8) ? BK_MEMORY_PROFILE_TINY :
+        g_physical_top < BK_MIB(16) ? BK_MEMORY_PROFILE_LOW : BK_MEMORY_PROFILE_NORMAL;
+    g_task_limit = compat_task_limit_for_top(g_physical_top);
 
     kprintf("[COMPAT] perfil=%s RAM_top=%u KiB heap=%u KiB tareas=%u "
             "CPU=fam%u/mod%u GUI=%uFPS TIMER=%uHz\n",

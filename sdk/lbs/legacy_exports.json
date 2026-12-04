@@ -17,6 +17,7 @@
     "bk_lang_translate",
     "bk_memory_detail",
     "bk_perf_benchmark",
+    "bk_perf_benchmark_detailed",
     "bk_perf_enabled",
     "bk_perf_reset",
     "bk_perf_set_enabled",

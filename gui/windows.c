@@ -1,6 +1,7 @@
 #include "../kernel/include/vision_resources.h"
 #include "../sdk/include/bleskernos_theme.h"
 #include "gui.h"
+#include "damage.h"
 #include "../kernel/include/memory.h"
 #include "../kernel/include/about_dialog.h"
 #include "../kernel/include/task.h"
@@ -54,15 +55,39 @@ static kspinlock_t g_content_staging_lock = KSPINLOCK_INITIALIZER;
  * bordes planos.  Estas primitivas se usan sólo sobre marcos y controles
  * pequeños: agregan detalle sin volver a pintar el cliente ni encarecer el
  * movimiento de ventanas. */
-static void cde_draw_bevel(gui_surface_t *surface, gui_rect_t bounds,
-                           bool sunken, uint32_t fill, int depth) {
+static void window_fill_except(gui_surface_t *surface, gui_rect_t bounds,
+                                gui_rect_t covered, uint32_t color) {
+    gui_rect_t pieces[4];
+    uint8_t count = gui_rect_subtract(bounds, covered, pieces);
+    for (uint8_t i = 0; i < count; ++i)
+        gui_gfx_fill_rect(surface, pieces[i], color);
+}
+
+/* Only published opaque pixels that this composition will actually copy
+ * may replace a background fill. Resize, missing cache and synchronous
+ * callbacks retain their original background initialization. */
+static gui_rect_t window_opaque_content(const gui_window_t *window) {
+    gui_rect_t content = gui_window_content_rect(window);
+    if (window->streaming_content && window->stream_ready &&
+        window->stream_pixels && window->stream_width && window->stream_height)
+        return content;
+    if (!window->streaming_content && window->content_paint &&
+        window->content_pid && window->content_ready && window->content_cache &&
+        window->content_cache_width >= content.w &&
+        window->content_cache_height >= content.h)
+        return content;
+    return (gui_rect_t){0, 0, 0, 0};
+}
+
+static void cde_draw_bevel_except(gui_surface_t *surface, gui_rect_t bounds,
+                           bool sunken, uint32_t fill, int depth, gui_rect_t covered) {
     uint32_t light_outer = BK_THEME_BEVEL_OUTER_TL(sunken);
     uint32_t light_inner = BK_THEME_BEVEL_INNER_TL(sunken);
     uint32_t dark_outer = BK_THEME_BEVEL_OUTER_BR(sunken);
     uint32_t dark_inner = BK_THEME_BEVEL_INNER_BR(sunken);
 
     if (!surface || bounds.w <= 0 || bounds.h <= 0) return;
-    gui_gfx_fill_rect(surface, bounds, fill);
+    window_fill_except(surface, bounds, covered, fill);
     if (depth < 1 || bounds.w < 3 || bounds.h < 3) return;
 
     gui_gfx_fill_rect(surface,
@@ -90,13 +115,27 @@ static void cde_draw_bevel(gui_surface_t *surface, gui_rect_t bounds,
     }
 }
 
+static void cde_draw_bevel(gui_surface_t *surface, gui_rect_t bounds,
+                           bool sunken, uint32_t fill, int depth) {
+    cde_draw_bevel_except(surface, bounds, sunken, fill, depth,
+                          (gui_rect_t){0, 0, 0, 0});
+}
+
 static void cde_stipple_rect(gui_surface_t *surface, gui_rect_t bounds,
                              uint32_t color) {
-    int y;
-    if (!surface || bounds.w < 3 || bounds.h < 3) return;
-    for (y = bounds.y + 1; y < bounds.y + bounds.h - 1; y += 3) {
+    gui_rect_t visible;
+    if (!surface || !surface->pixels || bounds.w < 3 || bounds.h < 3 ||
+        !gui_rect_intersect((gui_rect_t){bounds.x+1,bounds.y+1,bounds.w-2,bounds.h-2},
+                            gui_gfx_get_clip(surface), &visible)) return;
+    /* Keep the stipple's phase anchored to the original rectangle. Damage
+     * inside the client must not walk every title/border pixel just to have
+     * putpixel reject it, and tiny clips need only visit their own dots. */
+    int y = bounds.y + 1;
+    y += ((visible.y - y + 2) / 3) * 3;
+    for (; y < visible.y + visible.h; y += 3) {
         int x = bounds.x + 1 + ((y / 3) & 1);
-        for (; x < bounds.x + bounds.w - 1; x += 4)
+        if (x < visible.x) x += ((visible.x - x + 3) / 4) * 4;
+        for (; x < visible.x + visible.w; x += 4)
             gui_gfx_putpixel(surface, x, y, color);
     }
 }
@@ -124,6 +163,10 @@ static uint32_t content_staging_slot_limit(void) {
     /* 64 MiB leaves a ~20 MiB heap. Four 800x600 staging buffers plus
        client caches exhaust it when administration tools open together. */
     if (top <= 96U * 1024U * 1024U) return 1U;
+    /* Use the heap budget as well as installed RAM. At 192 MiB the compact
+       VM pool leaves a 48 MiB heap, where four staging buffers contend with
+       Wine and the VFS cache. The compositor already retries missed slots. */
+    if (mm_heap_size() <= 48U * 1024U * 1024U) return 2U;
     return GUI_CONTENT_STAGING_POOL_SIZE;
 }
 #endif
@@ -1105,6 +1148,7 @@ bool gui_window_capture_content(gui_window_t *window,
         surface->storage_width == window->content_cache_width &&
         surface->storage_height == window->content_cache_height) {
         window->content_ready = true;
+        if(++window->content_generation==0U)window->content_generation++;
         return true;
     }
     screen = (gui_rect_t){0, 0, surface->width, surface->height};
@@ -1113,6 +1157,40 @@ bool gui_window_capture_content(gui_window_t *window,
 
     pixels = (uint32_t)source.w * (uint32_t)source.h;
     rgb332 = content_cache_uses_rgb332();
+    /* Compact SDK clients already rendered a complete, tightly packed ARGB
+     * cache. Publish it by exchanging ownership with the borrowed pool slot;
+     * copying the same client pixels into another allocation only adds RAM
+     * traffic and holds the compositor lock longer. Legacy full-desktop and
+     * indexed surfaces keep their conversion/copy path. */
+    int slot = window->content_staging_slot;
+    if (!rgb332 && window->compact_content &&
+        window->content_staging_active && surface == &window->content_staging &&
+        slot >= 0 && slot < GUI_CONTENT_STAGING_POOL_SIZE &&
+        surface->origin_x == content.x && surface->origin_y == content.y &&
+        source.x == content.x && source.y == content.y &&
+        source.w == content.w && source.h == content.h &&
+        surface->pitch == (uint16_t)source.w &&
+        surface->storage_width == (uint16_t)source.w &&
+        surface->storage_height == (uint16_t)source.h &&
+        g_content_staging_pool[slot].surface.pixels == surface->pixels) {
+        gui_content_staging_slot_t *borrowed = &g_content_staging_pool[slot];
+        uint32_t *old = window->content_cache;
+        uint32_t old_capacity = (uint32_t)window->content_cache_width *
+                                window->content_cache_height;
+        if (window->content_cache_rgb332 && old) {
+            kfree(old);
+            old = NULL;
+        }
+        window->content_cache = surface->pixels;
+        window->content_cache_width = (uint16_t)source.w;
+        window->content_cache_height = (uint16_t)source.h;
+        window->content_cache_rgb332 = false;
+        window->content_ready = true;
+        if(++window->content_generation==0U)window->content_generation++;
+        borrowed->surface.pixels = old;
+        borrowed->capacity = old ? old_capacity : 0U;
+        return true;
+    }
     if (!window->content_cache ||
         window->content_cache_width != (uint16_t)source.w ||
         window->content_cache_height != (uint16_t)source.h ||
@@ -1145,6 +1223,7 @@ bool gui_window_capture_content(gui_window_t *window,
         }
     }
     window->content_ready = true;
+    if(++window->content_generation==0U)window->content_generation++;
     return true;
 }
 #endif
@@ -1247,16 +1326,48 @@ bool gui_window_update_stream(gui_window_t *window, const uint32_t *pixels,
     return true;
 }
 
+/* Software windows are opaque and the list is painted back to front. Avoid
+ * reading/converting client pixels which a later window will overwrite. One
+ * covering window bounds the split to four pieces, with no allocations. GPU
+ * layers need complete captures, so leave their backing stores untouched. */
+static uint8_t window_content_regions(const gui_window_t *window,
+                                       gui_rect_t visible, gui_rect_t out[4]) {
+    gui_rect_t covered = {0,0,0,0};
+    if (window->next && window->desktop &&
+        !gui_gpu_compositor_needed(window->desktop)) {
+        for (const gui_window_t *above = window->next; above; above = above->next) {
+            gui_rect_t overlap;
+            if (above->visible && !above->minimized &&
+                gui_rect_intersect(visible, above->bounds, &overlap) &&
+                gui_damage_area(overlap) > gui_damage_area(covered)) {
+                covered = overlap;
+                if (covered.w == visible.w && covered.h == visible.h) break;
+            }
+        }
+    }
+    /* Several extra row copies are not worthwhile for a thin overlap. Keep
+     * the sequential copy unless at least a quarter of its pixels disappear. */
+    if (gui_damage_area(covered) < gui_damage_area(visible) / 4U) {
+        out[0] = visible;
+        return 1U;
+    }
+    return gui_rect_subtract(visible, covered, out);
+}
+
 void gui_window_paint_stream_content(gui_surface_t *surface,
                                      const gui_window_t *window,
                                      gui_rect_t clip) {
-    gui_rect_t content;
+    gui_rect_t content, visible, regions[4];
     if (!surface || !window || !window->streaming_content ||
         !window->stream_ready || !window->stream_pixels ||
         !window->stream_width || !window->stream_height) return;
     content = gui_window_content_rect(window);
-    gui_gfx_draw_xrgb(surface, content, clip, window->stream_pixels,
-                      window->stream_width, window->stream_height);
+    if (!gui_rect_intersect(content, clip, &visible) ||
+        !gui_rect_intersect(visible, gui_gfx_get_clip(surface), &visible)) return;
+    uint8_t count = window_content_regions(window, visible, regions);
+    for (uint8_t i = 0; i < count; ++i)
+        gui_gfx_draw_xrgb(surface, content, regions[i], window->stream_pixels,
+                          window->stream_width, window->stream_height);
 }
 
 void gui_window_paint_cached_content(gui_surface_t *surface,
@@ -1281,21 +1392,26 @@ void gui_window_paint_cached_content(gui_surface_t *surface,
     if (!gui_rect_intersect(content, clip, &visible) ||
         !gui_rect_intersect(visible, surface_clip, &visible)) return;
 
-    for (int y = visible.y; y < visible.y + visible.h; y++) {
-        uint32_t source_y = (uint32_t)(y - content.y);
-        uint32_t source_x = (uint32_t)(visible.x - content.x);
-        uint32_t *dst = &surface->pixels[(uint32_t)y * surface->pitch +
-                                         (uint32_t)visible.x];
-        if (window->content_cache_rgb332) {
-            const uint8_t *src =
-                (const uint8_t *)(const void *)window->content_cache +
-                source_y * window->content_cache_width + source_x;
-            for (int x = 0; x < visible.w; x++)
-                dst[x] = content_rgb332_to_888(src[x]);
-        } else {
-            kmemcpy(dst, &window->content_cache[source_y *
-                        window->content_cache_width + source_x],
-                    (size_t)visible.w * sizeof(uint32_t));
+    gui_rect_t regions[4];
+    uint8_t count = window_content_regions(window, visible, regions);
+    for (uint8_t i = 0; i < count; ++i) {
+        visible = regions[i];
+        for (int y = visible.y; y < visible.y + visible.h; y++) {
+            uint32_t source_y = (uint32_t)(y - content.y);
+            uint32_t source_x = (uint32_t)(visible.x - content.x);
+            uint32_t *dst = &surface->pixels[(uint32_t)y * surface->pitch +
+                                             (uint32_t)visible.x];
+            if (window->content_cache_rgb332) {
+                const uint8_t *src =
+                    (const uint8_t *)(const void *)window->content_cache +
+                    source_y * window->content_cache_width + source_x;
+                for (int x = 0; x < visible.w; x++)
+                    dst[x] = content_rgb332_to_888(src[x]);
+            } else {
+                kmemcpy(dst, &window->content_cache[source_y *
+                            window->content_cache_width + source_x],
+                        (size_t)visible.w * sizeof(uint32_t));
+            }
         }
     }
 }
@@ -1361,10 +1477,16 @@ void gui_window_paint(gui_surface_t *surface, gui_window_t *window, gui_rect_t c
     int title_x;
 
     if (!surface || !window || !window->visible) return;
-    if (!gui_rect_intersect(window->bounds, clip, &frame)) return;
+    if (!gui_rect_intersect(window->bounds, clip, &frame) ||
+        !gui_rect_intersect(frame, gui_gfx_get_clip(surface), &frame)) return;
+    gui_rect_t opaque = window_opaque_content(window), inside;
+    if (gui_rect_intersect(frame, opaque, &inside) &&
+        inside.x == frame.x && inside.y == frame.y &&
+        inside.w == frame.w && inside.h == frame.h) return;
 
     if (window->borderless) {
-        gui_gfx_fill_rect(surface, window->bounds, window->bg_color);
+        window_fill_except(surface, window->bounds,
+                           window_opaque_content(window), window->bg_color);
         return;
     }
 
@@ -1386,7 +1508,7 @@ void gui_window_paint(gui_surface_t *surface, gui_window_t *window, gui_rect_t c
 
     /* Marco ancho de workstation: dos relieves exteriores, canal interior y
      * grano discreto.  El centro no se rasteriza píxel a píxel. */
-    cde_draw_bevel(surface, frame, false, GUI_CDE_FACE, 2);
+    cde_draw_bevel_except(surface, frame, false, GUI_CDE_FACE, 2, body);
     if (frame.w > 8 && frame.h > 8) {
         gui_gfx_draw_rect(surface,
             (gui_rect_t){frame.x + 3, frame.y + 3,
@@ -1410,7 +1532,8 @@ void gui_window_paint(gui_surface_t *surface, gui_window_t *window, gui_rect_t c
 
     cde_draw_bevel(surface, titlebar, true, title_bg, 1);
     cde_stipple_rect(surface, titlebar, title_grain);
-    gui_gfx_fill_rect(surface, body, window->bg_color);
+    window_fill_except(surface, body, window_opaque_content(window),
+                       window->bg_color);
 
     left_button = (gui_rect_t){frame.x + GUI_BORDER_SIZE,
                                frame.y + 4, 16, 16};

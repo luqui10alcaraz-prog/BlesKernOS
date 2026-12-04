@@ -55,6 +55,7 @@ typedef struct {
     volatile uint32_t tx_lock;
     volatile bool running;
     const pci_device_t *pci;
+    uint32_t rx_bad, rx_overflow, rx_stuck, tx_timeout;
 } rtl8139_state_t;
 
 static rtl8139_state_t g_rtl;
@@ -120,11 +121,12 @@ static void rtl_receive_poll(void) {
             uint32_t now=pit_get_ticks(),limit=pit_get_frequency_hz()/10U;
             if(!limit)limit=1;
             if(!g_rtl.rx_pending){g_rtl.rx_pending=true;g_rtl.rx_pending_tick=now;}
-            else if((uint32_t)(now-g_rtl.rx_pending_tick)>=limit)rtl_receive_restart();
+            else if((uint32_t)(now-g_rtl.rx_pending_tick)>=limit){g_rtl.rx_stuck++;rtl_receive_restart();}
             break;
         }
         g_rtl.rx_pending=false;
         if (!(status & RTL_RX_OK) || wire_length < 18U || wire_length > 1522U) {
+            g_rtl.rx_bad++;
             /* Un encabezado corrupto desincroniza el anillo: recuperar la NIC. */
             rtl_receive_restart();
             return;
@@ -142,7 +144,7 @@ static void rtl_receive_poll(void) {
     }
     {
         uint16_t interrupts = in16((uint16_t)(g_rtl.io + RTL_ISR));
-        if(interrupts&0x50U)rtl_receive_restart(); /* RX overflow/FIFO overrun */
+        if(interrupts&0x50U){g_rtl.rx_overflow++;rtl_receive_restart();} /* RX overflow/FIFO overrun */
         if (interrupts) out16((uint16_t)(g_rtl.io + RTL_ISR), interrupts);
     }
 }
@@ -190,7 +192,7 @@ static bool rtl_send(const void *frame, uint16_t length) {
         }
         /* Nunca dormir/yield con el lock tomado: el poll RX puede necesitar
            enviar un ACK TCP desde otra tarea o desde otro CPU. */
-        if ((uint32_t)(pit_get_ticks() - start) >= timeout) return false;
+        if ((uint32_t)(pit_get_ticks() - start) >= timeout) { g_rtl.tx_timeout++; return false; }
         task_yield();
     }
 }
@@ -199,6 +201,43 @@ static bool rtl_link_up(void) {
     /* PHY link status is latch-low; the first read clears old link loss. */
     (void)in16((uint16_t)(g_rtl.io + RTL_BMSR));
     return (in16((uint16_t)(g_rtl.io + RTL_BMSR)) & 0x0004U) != 0U;
+}
+
+static void rtl_diagnostic(void) {
+    const pci_device_t *d=g_rtl.pci;
+    if (!g_rtl.running || !d) { kprintf("[ETHDIAG] RTL8139 inactive\n"); return; }
+    uint16_t command=pci_config_read16(d->bus,d->slot,d->function,4);
+    uint16_t bmsr1=in16((uint16_t)(g_rtl.io+RTL_BMSR));
+    uint16_t bmsr2=in16((uint16_t)(g_rtl.io+RTL_BMSR));
+    kprintf("[ETHDIAG] driver=rtl8139 PCI=%x:%x rev=%x BDF=%u:%u.%u BAR0=%x cmd=%x IRQ=%u pin=%u mode=poll IRQ-count=not-applicable\n",
+            d->vendor_id,d->device_id,d->revision_id,d->bus,d->slot,d->function,d->bars[0],command,d->interrupt_line,d->interrupt_pin);
+    if (pci_config_read16(d->bus,d->slot,d->function,6)&0x10U) {
+        uint8_t p=(uint8_t)(pci_config_read32(d->bus,d->slot,d->function,0x34U)&0xFCU);
+        bool found=false;
+        for (uint32_t n=0;n<48U && p>=0x40U && p<=0xFCU;n++) {
+            uint32_t cap=pci_config_read32(d->bus,d->slot,d->function,(uint8_t)(p&0xFCU));
+            if ((cap&255U)==1U && p<=0xF8U) {
+                uint16_t pmcsr=pci_config_read16(d->bus,d->slot,d->function,(uint8_t)(p+4U));
+                kprintf("[ETHDIAG] PCI PM capability=%x PMCSR=%x state=D%u\n",p,pmcsr,pmcsr&3U);
+                found=true; break;
+            }
+            p=(uint8_t)((cap>>8)&0xFCU);
+        }
+        if (!found) kprintf("[ETHDIAG] PCI PM capability absent or invalid\n");
+    } else kprintf("[ETHDIAG] PCI capabilities absent\n");
+    kprintf("[ETHDIAG] MAC=%x:%x:%x:%x:%x:%x CR=%x IMR=%x ISR=%x RCR=%x TCR=%x\n",
+            g_rtl.mac[0],g_rtl.mac[1],g_rtl.mac[2],g_rtl.mac[3],g_rtl.mac[4],g_rtl.mac[5],
+            inb((uint16_t)(g_rtl.io+RTL_COMMAND)),in16((uint16_t)(g_rtl.io+RTL_IMR)),in16((uint16_t)(g_rtl.io+RTL_ISR)),
+            inl((uint16_t)(g_rtl.io+RTL_RCR)),inl((uint16_t)(g_rtl.io+RTL_TCR)));
+    kprintf("[ETHDIAG] PHY BMCR=%x BMSR-first=%x BMSR-current=%x ANAR=%x ANLPAR=%x link=%u\n",
+            in16((uint16_t)(g_rtl.io+0x62U)),bmsr1,bmsr2,in16((uint16_t)(g_rtl.io+0x66U)),
+            in16((uint16_t)(g_rtl.io+0x68U)),!!(bmsr2&4U));
+    kprintf("[ETHDIAG] DMA RX=%x offset=%u CAPR=%x CBR=%x bad=%u overflow=%u stuck=%u TX-timeout=%u\n",
+            (uint32_t)(uintptr_t)g_rtl.rx_ring,g_rtl.rx_offset,in16((uint16_t)(g_rtl.io+RTL_CAPR)),
+            in16((uint16_t)(g_rtl.io+0x3AU)),g_rtl.rx_bad,g_rtl.rx_overflow,g_rtl.rx_stuck,g_rtl.tx_timeout);
+    for (uint32_t i=0;i<RTL_TX_SLOTS;i++)
+        kprintf("[ETHDIAG] TX%u DMA=%x status=%x\n",i,(uint32_t)(uintptr_t)g_rtl.tx_buffer[i],
+                inl((uint16_t)(g_rtl.io+RTL_TX_STATUS+i*4U)));
 }
 
 static const net_device_ops_t g_net_ops = {
@@ -224,11 +263,18 @@ static bool rtl_init(void) {
             break;
         }
     }
-    if (!device || !(device->bars[0] & 1U) || (device->bars[0]&~3U)>0xFFFFU) return false;
+    /* The full register block must fit in the x86 I/O address space. */
+    if (!device || !(device->bars[0] & 1U) || !(device->bars[0]&~3U) ||
+        (device->bars[0]&~3U)>0xFF00U) return false;
     g_rtl.pci = device;
     g_rtl.io = (uint16_t)(device->bars[0] & ~3U);
-    if (!pci_enable_command(device, PCI_COMMAND_IO | PCI_COMMAND_BUSMASTER) ||
-        !rtl_reset()) return false;
+    if (!pci_enable_command(device, PCI_COMMAND_IO | PCI_COMMAND_BUSMASTER)) return false;
+    if ((pci_config_read16(device->bus,device->slot,device->function,4) &
+         (PCI_COMMAND_IO | PCI_COMMAND_BUSMASTER)) != (PCI_COMMAND_IO | PCI_COMMAND_BUSMASTER)) {
+        kprintf("[RTL8139] PCI IO/bus-master enable did not stick\n");
+        return false;
+    }
+    if (!rtl_reset()) { kprintf("[RTL8139] reset timeout IO=%x\n",g_rtl.io); return false; }
     for (uint8_t i = 0; i < 6; i++)
         g_rtl.mac[i] = inb((uint16_t)(g_rtl.io + RTL_MAC0 + i));
     if ((g_rtl.mac[0] & 1U) || !(g_rtl.mac[0] | g_rtl.mac[1] |
@@ -258,12 +304,15 @@ static bool rtl_init(void) {
     g_rtl.running = true;
     if (!netdev_register(&g_net_ops)) {
         g_rtl.running = false;
+        outb((uint16_t)(g_rtl.io + RTL_COMMAND), 0);
         rtl_release();
         return false;
     }
+    netdev_register_diagnostic(rtl_diagnostic);
     if (task_create("rtl8139-rx", rtl_poll_task, NULL) < 0) {
         netdev_unregister(&g_net_ops);
         g_rtl.running = false;
+        outb((uint16_t)(g_rtl.io + RTL_COMMAND), 0);
         rtl_release();
         return false;
     }
@@ -271,6 +320,7 @@ static bool rtl_init(void) {
             device->vendor_id, device->device_id, g_rtl.io,
             g_rtl.mac[0], g_rtl.mac[1], g_rtl.mac[2],
             g_rtl.mac[3], g_rtl.mac[4], g_rtl.mac[5]);
+    rtl_diagnostic();
     return true;
 }
 

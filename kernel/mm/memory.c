@@ -89,6 +89,11 @@ static uint32_t g_vm_frame_used;
 static uint32_t g_vm_frame_hint;
 static uint32_t g_vm_frame_reserved_pages;
 static uint32_t g_vm_frame_bitmap[MM_VM_POOL_BITMAP_WORDS];
+#if BLESK_WINE_MEMORY_AUDIT
+/* Observed by the stopped-VM diagnostic. The allocator lock serializes
+ * updates, and reservation bits are excluded from the peak. */
+static volatile uint32_t g_mem_audit_vm_peak_pages;
+#endif
 
 static uint32_t mm_lock(void) {
     return kspin_lock_irqsave(&g_mm_heap_lock);
@@ -110,22 +115,21 @@ static void mm_vm_bit_clear(uint32_t page) {
     g_vm_frame_bitmap[page >> 5U] &= ~(1U << (page & 31U));
 }
 
-static bool mm_win32_image_reserved(uint32_t address) {
-    return address >= MM_WIN32_IMAGE_RESERVE_START &&
-           address < MM_WIN32_IMAGE_RESERVE_END;
+static bool mm_vm_image_window_reserved(uint32_t address) {
+    return (address >= MM_WIN32_IMAGE_RESERVE_START &&
+            address < MM_WIN32_IMAGE_RESERVE_END) ||
+           (address >= MM_LINUX_EXEC_RESERVE_START &&
+            address < MM_LINUX_EXEC_RESERVE_END);
 }
 
-/* The VM pool is represented by one contiguous bitmap. Mark the Win32 image
- * window permanently busy when physical RAM/pool crosses it, effectively
- * turning the bitmap into two allocatable extents without redesigning the
- * frame allocator. Those pages are intentionally never returned as backing. */
-static void mm_vm_reserve_win32_image_window(void) {
+/* The VM pool is represented by one contiguous bitmap. Mark each image
+ * window permanently busy when the physical pool crosses it. Those pages
+ * are intentionally never returned as backing. */
+static void mm_vm_reserve_image_window(uint32_t start, uint32_t end) {
     uint32_t first, last;
     if (!g_vm_frame_pages || g_vm_frame_start >= g_vm_frame_end) return;
-    first = g_vm_frame_start > MM_WIN32_IMAGE_RESERVE_START
-        ? g_vm_frame_start : MM_WIN32_IMAGE_RESERVE_START;
-    last = g_vm_frame_end < MM_WIN32_IMAGE_RESERVE_END
-        ? g_vm_frame_end : MM_WIN32_IMAGE_RESERVE_END;
+    first = g_vm_frame_start > start ? g_vm_frame_start : start;
+    last = g_vm_frame_end < end ? g_vm_frame_end : end;
     first = (first + MM_PAGE_SIZE - 1U) & ~(MM_PAGE_SIZE - 1U);
     last &= ~(MM_PAGE_SIZE - 1U);
     if (first >= last) return;
@@ -137,6 +141,50 @@ static void mm_vm_reserve_win32_image_window(void) {
         g_vm_frame_used++;
         g_vm_frame_reserved_pages++;
     }
+}
+
+/* Preserve space for the compositor and identity allocations in compact
+ * machines. Where the ELF hole clips the upper pool, include free memory
+ * below it in the same bitmap. The hole itself is never allocatable. */
+static uint32_t mm_vm_compact_pool_start(uint32_t start, uint32_t end, uint32_t target) {
+#if BLESK_WINE_WIDE_HEAP
+    const uint32_t min_heap = 56U * 1024U * 1024U;
+#else
+    const uint32_t min_heap = 48U * 1024U * 1024U;
+#endif
+    if (end > MM_LINUX_EXEC_RESERVE_START && end <= MM_LINUX_EXEC_RESERVE_END &&
+        start < MM_LINUX_EXEC_RESERVE_START) {
+        /* No usable RAM above the ELF window. Base the split on the usable
+         * span below it, retaining the same heap floor when both fit. */
+        uint32_t span = MM_LINUX_EXEC_RESERVE_START - start;
+        if (span >= min_heap + MM_VM_POOL_MIN_BYTES && target > span - min_heap)
+            target = span - min_heap;
+        return target < span ? MM_LINUX_EXEC_RESERVE_START - target : start;
+    }
+    const uint32_t hole = MM_LINUX_EXEC_RESERVE_END - MM_LINUX_EXEC_RESERVE_START;
+    if (end <= MM_LINUX_EXEC_RESERVE_END || end > 224U * 1024U * 1024U ||
+        start >= MM_LINUX_EXEC_RESERVE_START ||
+        MM_LINUX_EXEC_RESERVE_START - start < min_heap ||
+        end - start <= min_heap + hole)
+        return MM_LINUX_EXEC_RESERVE_END;
+    uint32_t maximum = end - start - min_heap - hole;
+    if (target > maximum) target = maximum;
+    if (target <= end - MM_LINUX_EXEC_RESERVE_END)
+        return MM_LINUX_EXEC_RESERVE_END;
+    return end - target - hole;
+}
+
+static uint32_t mm_vm_pool_divisor(uint32_t physical_top) {
+#if BLESK_WINE_LOW_RAM_EXPERIMENT
+    /* Disposable builds can investigate the VM/heap tradeoff near 64 and
+     * 128 MiB. E820 normally puts the top just below the nominal RAM size.
+     * This does not alter the production low-memory split or Wine policy. */
+    if (physical_top >= 56U * 1024U * 1024U &&
+        physical_top < 72U * 1024U * 1024U) return 2U;
+    if (physical_top >= 112U * 1024U * 1024U &&
+        physical_top < 128U * 1024U * 1024U) return 2U;
+#endif
+    return physical_top >= 128U * 1024U * 1024U ? 2U : 4U;
 }
 
 static bool mm_block_valid_locked(const heap_block_t *block) {
@@ -409,15 +457,15 @@ static void mm_detect_system_memory(void) {
     /* Carve the frame pool from the top of the contiguous E820 region. At
      * 1 GiB Wine's concurrent services exhaust a half-span VM pool during
      * fork; at that size reserve three quarters while retaining roughly
-     * 250 MiB for the identity heap. Smaller machines retain the old split. */
+     * 250 MiB for the identity heap. Compact machines are adjusted around
+     * the Linux/i386 image window below. */
     vm_minimum = system_physical_top < 31U * 1024U * 1024U
         ? 1024U * 1024U : (system_physical_top < 47U * 1024U * 1024U
         ? 2U * 1024U * 1024U : MM_VM_POOL_MIN_BYTES);
     if (system_physical_top >= MM_VM_POOL_MIN_RAM &&
         candidate_end > candidate_start + vm_minimum + MM_PAGE_SIZE) {
         uint32_t span = candidate_end - candidate_start;
-        uint32_t divisor = system_physical_top >= (128U * 1024U * 1024U)
-            ? 2U : 4U;
+        uint32_t divisor = mm_vm_pool_divisor(system_physical_top);
         vm_reserve = system_physical_top >= (768U * 1024U * 1024U)
             ? span - span / 4U : span / divisor;
         /* Native 32 MiB desktops use the heap for application images; only
@@ -427,21 +475,23 @@ static void mm_detect_system_memory(void) {
         if (vm_reserve > MM_VM_POOL_MAX_BYTES) vm_reserve = MM_VM_POOL_MAX_BYTES;
         vm_reserve &= ~(MM_PAGE_SIZE - 1U);
 
-        /* 0x08000000-0x09ffffff is intentionally kept free as the Linux/i386
-         * ET_EXEC virtual window. If the top-of-RAM pool would overlap that
-         * hole, place the pool immediately below it instead. */
+        /* Keep the Linux/i386 ET_EXEC window free. A compact pool may span
+         * the hole, with its occupied bits set before any allocations. */
         if (candidate_end > MM_LINUX_EXEC_RESERVE_START &&
             candidate_end <= MM_LINUX_EXEC_RESERVE_END) {
             heap_candidate_end = MM_LINUX_EXEC_RESERVE_START;
-            if (heap_candidate_end > candidate_start + vm_reserve) {
+            uint32_t proposed_start = mm_vm_compact_pool_start(candidate_start,
+                                                               candidate_end, vm_reserve);
+            if (proposed_start > candidate_start) {
                 g_vm_frame_end = heap_candidate_end;
-                g_vm_frame_start = heap_candidate_end - vm_reserve;
+                g_vm_frame_start = proposed_start;
             }
         } else {
             uint32_t proposed_start = candidate_end - vm_reserve;
             if (candidate_end > MM_LINUX_EXEC_RESERVE_END &&
                 proposed_start < MM_LINUX_EXEC_RESERVE_END)
-                proposed_start = MM_LINUX_EXEC_RESERVE_END;
+                proposed_start = mm_vm_compact_pool_start(candidate_start,
+                                                           candidate_end, vm_reserve);
             if (proposed_start > candidate_start + MM_PAGE_SIZE) {
                 g_vm_frame_start = proposed_start;
                 g_vm_frame_end = candidate_end;
@@ -462,10 +512,10 @@ static void mm_detect_system_memory(void) {
         }
     }
 
-    /* Large-memory configurations can place the physical VM pool across
-     * 0x30000000. Keep that range free of all kernel backing so a process CR3
-     * may replace the inherited identity PTEs with Wine's fixed image pages. */
-    mm_vm_reserve_win32_image_window();
+    /* Keep image windows free of kernel backing so a process CR3 may
+     * replace inherited identity PTEs with its fixed image pages. */
+    mm_vm_reserve_image_window(MM_WIN32_IMAGE_RESERVE_START, MM_WIN32_IMAGE_RESERVE_END);
+    mm_vm_reserve_image_window(MM_LINUX_EXEC_RESERVE_START, MM_LINUX_EXEC_RESERVE_END);
 
     /* Deje al menos una pagina para metadata y allocations pequeñas. */
     if (heap_candidate_end <= candidate_start + MM_PAGE_SIZE) {
@@ -535,6 +585,10 @@ bool mm_vm_frame_alloc(uint32_t page_count, uint32_t *physical_out) {
                 for (uint32_t i = 0U; i < page_count; i++)
                     mm_vm_bit_set(run_start + i);
                 g_vm_frame_used += page_count;
+#if BLESK_WINE_MEMORY_AUDIT
+                uint32_t used = g_vm_frame_used - g_vm_frame_reserved_pages;
+                if (used > g_mem_audit_vm_peak_pages) g_mem_audit_vm_peak_pages = used;
+#endif
                 g_vm_frame_hint = run_start + page_count;
                 if (g_vm_frame_hint == g_vm_frame_pages) g_vm_frame_hint = 0U;
                 *physical_out = g_vm_frame_start + run_start * MM_PAGE_SIZE;
@@ -568,7 +622,7 @@ void mm_vm_frame_free(uint32_t physical_address, uint32_t page_count) {
         /* Reserved image-window bits are permanent ownership markers, not
          * allocations. Never let an erroneous/free-overlapping range expose
          * them to the allocator again. */
-        if (mm_win32_image_reserved(address)) continue;
+        if (mm_vm_image_window_reserved(address)) continue;
         if (!mm_vm_bit_test(first + i)) continue;
         mm_vm_bit_clear(first + i);
         if (g_vm_frame_used) g_vm_frame_used--;
@@ -600,11 +654,11 @@ bool mm_kernel_identity_overlaps(uint32_t address, uint32_t length) {
         g_vm_frame_start < g_vm_frame_end) {
         uint32_t first = address > g_vm_frame_start ? address : g_vm_frame_start;
         uint32_t last = end < g_vm_frame_end ? end : g_vm_frame_end;
-        /* The Win32 image hole is physically unused by the VM allocator. Its
-         * inherited identity PTE is therefore safe to shadow in one process.
-         * Any overlap with the surrounding live frame pool remains forbidden. */
-        if (first < MM_WIN32_IMAGE_RESERVE_START ||
-            last > MM_WIN32_IMAGE_RESERVE_END) return true;
+        bool in_win32_window = first >= MM_WIN32_IMAGE_RESERVE_START &&
+                               last <= MM_WIN32_IMAGE_RESERVE_END;
+        bool in_linux_window = first >= MM_LINUX_EXEC_RESERVE_START &&
+                               last <= MM_LINUX_EXEC_RESERVE_END;
+        if (!in_win32_window && !in_linux_window) return true;
     }
     if (address >= heap_end_address || end <= heap_start_address) return false;
     /* The ET_EXEC hole is excluded from allocations, except for the heap
@@ -867,8 +921,7 @@ void mm_init(void) {
                 g_vm_frame_start, g_vm_frame_end,
                 (g_vm_frame_pages * MM_PAGE_SIZE) / 1024U, g_vm_frame_pages);
         if (g_vm_frame_reserved_pages)
-            kprintf("  [MM] Win32 fixed-image hole: %x - %x (%u KiB reservados)\n",
-                    MM_WIN32_IMAGE_RESERVE_START, MM_WIN32_IMAGE_RESERVE_END,
+            kprintf("  [MM] Ventanas de imagen en pool VM: %u KiB reservados\n",
                     (g_vm_frame_reserved_pages * MM_PAGE_SIZE) / 1024U);
     }
     if (mm_heap_start() >= PE_FIXED_VIEW_END)
@@ -889,12 +942,13 @@ void mm_init(void) {
  * Calls happen outside the heap lock and may decline if their lock is busy. */
 extern uint32_t bk_graphics_cache_reclaim(void) __attribute__((weak));
 extern uint32_t gui_content_staging_reclaim(void) __attribute__((weak));
+extern uint32_t bfs4_cache_reclaim(size_t needed) __attribute__((weak));
 void *kmalloc(size_t size) {
     uint32_t caller = (uint32_t)(uintptr_t)__builtin_return_address(0);
     uint32_t flags;
     heap_block_t *blk;
     bool corrupt = false;
-    bool reclaimed = false;
+    unsigned reclaim_stage = 0U;
 
     if (!size || size > U32_MAX_VALUE - 3U) return NULL;
     size = ALIGN4(size);
@@ -942,12 +996,17 @@ retry:
         blk = blk->next;
     }
 
-    if(!corrupt && !reclaimed) {
-        mm_unlock(flags);reclaimed=true;
+    if(!corrupt && reclaim_stage==0U) {
+        mm_unlock(flags);reclaim_stage++;
         uint32_t recovered=0;
         if(bk_graphics_cache_reclaim)recovered+=bk_graphics_cache_reclaim();
         if(gui_content_staging_reclaim)recovered+=gui_content_staging_reclaim();
         if(recovered)goto retry;
+        flags=mm_lock();
+    }
+    if(!corrupt && reclaim_stage==1U && bfs4_cache_reclaim) {
+        mm_unlock(flags);reclaim_stage++;
+        if(bfs4_cache_reclaim(size))goto retry;
         flags=mm_lock();
     }
     if (!corrupt) {
@@ -965,9 +1024,9 @@ void *kzalloc(size_t size) {
     return ptr;
 }
 
-void *mm_alloc_guarded_stack(uint32_t requested_size, bool user_stack,
-                             void **allocation_out,
-                             uint32_t *usable_size_out) {
+static void *mm_alloc_guarded_impl(uint32_t requested_size, bool user_stack,
+                                   void **allocation_out,uint32_t *usable_size_out,
+                                   uint32_t minimum,uint32_t caller) {
     uint32_t usable_size;
     uint32_t total_size;
     uint8_t *raw;
@@ -977,7 +1036,7 @@ void *mm_alloc_guarded_stack(uint32_t requested_size, bool user_stack,
 
     if (allocation_out) *allocation_out = NULL;
     if (usable_size_out) *usable_size_out = 0U;
-    if (requested_size < 16384U) requested_size = 16384U;
+    if (requested_size < minimum) requested_size = minimum;
     if (requested_size > 0xFFFFFFFFU - (PAGING_PAGE_SIZE - 1U))
         return NULL;
     usable_size = (requested_size + PAGING_PAGE_SIZE - 1U) &
@@ -985,7 +1044,12 @@ void *mm_alloc_guarded_stack(uint32_t requested_size, bool user_stack,
     if (usable_size > 0xFFFFFFFFU - PAGING_PAGE_SIZE * 3U) return NULL;
     total_size = usable_size + PAGING_PAGE_SIZE * 3U;
     raw = (uint8_t *)kmalloc(total_size);
-    if (!raw) return NULL;
+    if (!raw) {
+        kprintf("[MM:GUARDED] fail=heap caller=%x requested=%u usable=%u total=%u user=%u\n",
+                caller,requested_size,
+                usable_size,total_size,user_stack?1U:0U);
+        return NULL;
+    }
     (void)mm_set_allocation_owner(raw, 0U);
     (void)mm_set_allocation_subsystem(raw,MM_SUBSYSTEM_PROCESS);
 
@@ -1016,6 +1080,18 @@ void *mm_alloc_guarded_stack(uint32_t requested_size, bool user_stack,
     if (allocation_out) *allocation_out = raw;
     if (usable_size_out) *usable_size_out = usable_size;
     return stack;
+}
+
+void *mm_alloc_guarded_stack(uint32_t requested_size, bool user_stack,
+                             void **allocation_out,uint32_t *usable_size_out) {
+    return mm_alloc_guarded_impl(requested_size,user_stack,allocation_out,usable_size_out,
+                                 16384U,(uint32_t)(uintptr_t)__builtin_return_address(0));
+}
+
+void *mm_alloc_guarded_storage(uint32_t requested_size,void **allocation_out,
+                               uint32_t *usable_size_out) {
+    return mm_alloc_guarded_impl(requested_size,false,allocation_out,usable_size_out,
+                                 PAGING_PAGE_SIZE,(uint32_t)(uintptr_t)__builtin_return_address(0));
 }
 
 void mm_free_guarded_stack(void *allocation, void *stack,

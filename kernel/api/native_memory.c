@@ -54,6 +54,17 @@ static void native_buffer_unpin(uint32_t pid,uint32_t address,uint32_t length,vo
     if(length)pager_unpin(pid,address,length);
     if(token)mm_unpin_address_allocation(token);
 }
+bool native_read_span_pin(uint32_t pid,const void *data,uint32_t bytes,void **token) {
+    if(!token)return false;
+    *token=NULL;
+    if(!pid || !data || !bytes || !paging_process_pin(pid))return false;
+    if(native_buffer_pin(pid,(uint32_t)(uintptr_t)data,bytes,false,token))return true;
+    paging_process_unpin(pid);return false;
+}
+void native_read_span_unpin(uint32_t pid,const void *data,uint32_t bytes,void *token) {
+    native_buffer_unpin(pid,(uint32_t)(uintptr_t)data,bytes,token);
+    paging_process_unpin(pid);
+}
 /* Bound scanning to mapped payloads and a finite amount of kernel work. The
  * caller pins the measured range again before a bounded operation, so racing
  * edits to a terminator cannot extend a write beyond the verified destination. */

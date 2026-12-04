@@ -10,8 +10,11 @@ code='''#include <assert.h>
 #include <pthread.h>
 #undef NULL
 #include "gui/gui.h"
-typedef pthread_mutex_t kspinlock_t;
+#define kspinlock_t pthread_mutex_t
+#undef KSPINLOCK_INITIALIZER
 #define KSPINLOCK_INITIALIZER PTHREAD_MUTEX_INITIALIZER
+#define kspin_lock_irqsave test_spin_lock_irqsave
+#define kspin_unlock_irqrestore test_spin_unlock_irqrestore
 static uint32_t kspin_lock_irqsave(kspinlock_t *lock){assert(!pthread_mutex_lock(lock));return 0;}
 static void kspin_unlock_irqrestore(kspinlock_t *lock,uint32_t flags){(void)flags;assert(!pthread_mutex_unlock(lock));}
 static uint32_t task_current_process_id(void){return 5;}

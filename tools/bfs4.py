@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import binascii
+import json
 import os
 from pathlib import Path
 import struct
@@ -306,7 +307,8 @@ def check(path: Path, boot_sectors: int = BOOT_SECTORS) -> None:
 
 
 def extract(path: Path, destination: Path,
-            boot_sectors: int = BOOT_SECTORS) -> None:
+            boot_sectors: int = BOOT_SECTORS,
+            mode_manifest: Path | None = None) -> None:
     """Extract BFS files for the CD/floppy installer build pipelines."""
     check(path, boot_sectors)
     destination.mkdir(parents=True, exist_ok=True)
@@ -329,6 +331,7 @@ def extract(path: Path, destination: Path,
             nodes[number] = values
 
         paths = {1: destination}
+        modes = {}
         pending = set(nodes) - {1}
         while pending:
             progress = False
@@ -342,6 +345,8 @@ def extract(path: Path, destination: Path,
                 if inode[3] & 0o170000 == MODE_DIR:
                     target.mkdir(exist_ok=True)
                 else:
+                    if mode_manifest is not None and inode[3] & 0o170000 == MODE_FILE:
+                        modes["/" + target.relative_to(destination).as_posix()] = inode[3] & 0o777
                     with target.open("wb") as out:
                         remain = inode[2]
                         indirect = b""
@@ -370,6 +375,8 @@ def extract(path: Path, destination: Path,
                 break
             if not progress:
                 raise ValueError("BFS has orphaned directory entries")
+    if mode_manifest is not None:
+        mode_manifest.write_text(json.dumps(modes, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def main() -> None:
@@ -388,6 +395,7 @@ def main() -> None:
     unpack.add_argument("image", type=Path)
     unpack.add_argument("destination", type=Path)
     unpack.add_argument("--boot-sectors", type=int, default=BOOT_SECTORS)
+    unpack.add_argument("--mode-manifest", type=Path, help="write regular file modes as JSON")
     recovery=sub.add_parser("recover",help="replay validated metadata undo on a stopped image")
     recovery.add_argument("image",type=Path)
     recovery.add_argument("--boot-sectors",type=int,default=BOOT_SECTORS)
@@ -402,7 +410,7 @@ def main() -> None:
     elif args.command == "check":
         check(args.image, args.boot_sectors)
     else:
-        extract(args.image, args.destination, args.boot_sectors)
+        extract(args.image, args.destination, args.boot_sectors, args.mode_manifest)
 
 
 if __name__ == "__main__":

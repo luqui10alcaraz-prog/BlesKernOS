@@ -1,0 +1,23 @@
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -426,6 +426,10 @@ static void scmdatabase_autostart_services(struct scmdatabase *db)
+ 
+     LIST_FOR_EACH_ENTRY(service, &db->services, struct service_entry, entry)
+     {
++        /* Existing prefixes can still have the emulated Bluetooth bus. */
++        if (service->config.dwServiceType == SERVICE_KERNEL_DRIVER &&
++            !wcsicmp(service->name, L"winebth")) continue;
++
+         if (service->config.dwStartType == SERVICE_BOOT_START ||
+             service->config.dwStartType == SERVICE_SYSTEM_START ||
+             service->config.dwStartType == SERVICE_AUTO_START ||
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1555,7 +1555,6 @@ static void install_root_pnp_devices(void)
+     }
+     root_devices[] =
+     {
+-        {"root\\wine\\winebth", "root\\winebth\0", "C:\\windows\\inf\\winebth.inf"},
+         {"root\\wine\\winebus", "root\\winebus\0", "C:\\windows\\inf\\winebus.inf"},
+         {"root\\wine\\wineusb", "root\\wineusb\0", "C:\\windows\\inf\\wineusb.inf"},
+     };

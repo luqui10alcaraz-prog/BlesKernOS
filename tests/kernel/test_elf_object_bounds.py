@@ -35,7 +35,9 @@ code=r'''
 #define kstrcmp strcmp
 #define kmemcpy memcpy
 static const char *g_elf_error;
-static unsigned char file[1024];static uint32_t file_size,position;
+static unsigned char file[4096];static uint32_t file_size,position;
+static unsigned import_resolutions,entry_resolutions,weak_resolutions;
+static bool fail_import_once;
 static unsigned nodes,calls,fail_call;
 static struct {unsigned char *p;uint32_t size;} blocks[32];
 static void *kmalloc(uint32_t size) {
@@ -66,12 +68,17 @@ static int32_t vfs_read(int fd,void *out,uint32_t size){(void)fd;if(position>fil
 static void vfs_close(int fd){(void)fd;}
 ''' + constants + types + function('static uint32_t elf_align(') + function('static bool elf_range_ok(') + helpers + r'''
 static uint32_t elf_symbol_value(const elf32_symbol_t *s,const char *names,const uint32_t *addresses,uint16_t count,bool user) {
-    (void)names;(void)user;
+    (void)user;
+    if(s->name && !strcmp(names+s->name,"import")){import_resolutions++;if(fail_import_once){fail_import_once=false;return 0;}return 0x12345678;}
+    if(s->name && !strcmp(names+s->name,"weak")){weak_resolutions++;return 0;}
+    if(s->name && !strcmp(names+s->name,"main"))entry_resolutions++;
     return s->shndx<count && s->shndx?addresses[s->shndx]+s->value:0;
 }
 ''' + function('static bool elf_validate(') + function('static bool elf_load(') + function('static bool elf_read_exact(') + function('static bool elf_load_streamed(') + r'''
 static void seed(void) {
     memset(file,0,sizeof(file));calls=0;fail_call=0;
+    import_resolutions=entry_resolutions=weak_resolutions=0;
+    fail_import_once=false;
     elf32_header_t *h=(void *)file;
     h->ident[0]=0x7f;h->ident[1]='E';h->ident[2]='L';h->ident[3]='F';h->ident[4]=h->ident[5]=1;
     h->type=ET_REL;h->machine=EM_386;h->version=EV_CURRENT;
@@ -90,9 +97,38 @@ static void run(bool streamed,bool expected) {
     if(ok){assert(image && entry);kfree(((void **)image)[-1]);}
     assert(ok==expected && !nodes);
 }
+static void cache_test(bool streamed,unsigned failure) {
+    seed();
+    elf32_section_t *s=(void *)(file+sizeof(elf32_header_t));
+    memset(file+256,0,sizeof(file)-256);
+    s[1].size=128;
+    s[2].offset=400;s[2].size=4*sizeof(elf32_symbol_t);
+    s[3].offset=480;s[3].size=18;memcpy(file+480,"\0main\0import\0weak\0",18);
+    elf32_symbol_t *sym=(void *)(file+400);
+    sym[1].name=1;sym[1].shndx=1;
+    sym[2].name=6;sym[2].info=0x10;
+    sym[3].name=13;sym[3].info=STB_WEAK<<4;
+    s[4]=(elf32_section_t){.type=SHT_REL,.offset=512,.size=32*sizeof(elf32_rel_t),.link=2,.info=1,.entsize=sizeof(elf32_rel_t)};
+    elf32_rel_t *rel=(void *)(file+512);
+    for(unsigned r=0;r<32;r++){rel[r].offset=r*4;rel[r].info=(((r%3)+1)<<8)|R_386_32;}
+    file_size=512+s[4].size;
+    if(failure==1)fail_call=streamed?6:3;
+    if(failure==2){assert(streamed);fail_call=7;}
+    if(failure==3)fail_import_once=true;
+    void *image=NULL,*entry=NULL;
+    bool ok=streamed?elf_load_streamed("fixture","main",&image,&entry,true):elf_load(file,file_size,"main",&image,&entry,true);
+    assert(ok && image && entry==image);
+    if(failure)assert(import_resolutions>1&&weak_resolutions>1&&entry_resolutions>1);
+    else assert(import_resolutions==1&&weak_resolutions==1&&entry_resolutions==1);
+    uint32_t *words=image;
+    for(unsigned r=0;r<32;r++)assert(words[r]==(r%3==0?(uint32_t)(uintptr_t)image:r%3==1?0x12345678U:0U));
+    kfree(((void **)image)[-1]);assert(!nodes);
+}
 int main(int argc,char **argv) {
     assert(argc==2);
     for(unsigned streamed=0;streamed<2;streamed++) {
+        cache_test(streamed,0);cache_test(streamed,1);cache_test(streamed,3);
+        if(streamed)cache_test(streamed,2);
         seed();run(streamed,true);
         elf32_section_t *s=(void *)(file+sizeof(elf32_header_t));
         seed();s[1].size=1;s[4]=(elf32_section_t){.type=SHT_REL,.offset=344,.size=8,.link=2,.info=1,.entsize=8};
@@ -110,7 +146,7 @@ int main(int argc,char **argv) {
             seed();fail_call=failure;run(streamed,false);
         }
     }
-    puts("PASS both ET_REL loaders: valid input, tiny relocation, bounded strings, malformed alignment/tables, overflow and OOM cleanup");
+    puts("PASS both ET_REL loaders: valid/malformed input, symbol cache resolves once (including weak zero), cache-OOM fallback, relocation results and OOM cleanup");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='bk-elf-bounds-') as directory:

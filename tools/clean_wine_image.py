@@ -39,7 +39,7 @@ try:
             try:changed.add(e.find(guest))
             except FileNotFoundError:pass
             e.update(guest,data);report['files'].append(guest)
-        for guest,source in [('/WINEGATE/bin/wine-launch',ROOT/'build/wine/wine-launch'),('/WINEGATE/bin/wine-launch.ELF',ROOT/'build/wine/wine-launch'),('/WINEGATE/bin/wine-ready.exe',ROOT/'build/wine/wine-ready.exe'),('/SYSTEM/SERVICES/VISION.BEX',ROOT/'build/system/services/vision.o')]:
+        for guest,source in [('/WINEGATE/bin/wine-launch',ROOT/'build/wine/wine-launch'),('/WINEGATE/bin/wine-launch.ELF',ROOT/'build/wine/wine-launch'),('/WINEGATE/bin/wine-ready.exe',ROOT/'build/wine/wine-ready.exe'),('/WINEGATE/bin/wine-link.exe',ROOT/'build/wine/wine-link.exe'),('/SYSTEM/SERVICES/VISION.BEX',ROOT/'build/system/services/vision.o')]:
             put(guest,source.read_bytes())
         put('/WINEGATE/prefix/user.reg',desktop_defaults(e.contents('/WINEGATE/prefix/user.reg')))
         if a.winzip_test:

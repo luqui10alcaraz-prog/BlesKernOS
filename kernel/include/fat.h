@@ -134,6 +134,8 @@ bool fat_list_dir_metadata(const fat_fs_t *fs, const fat_dir_entry_t *dir,
     uint32_t max_entries, uint32_t *count);
 bool fat_list_root(const fat_fs_t *fs, fat_dir_entry_t *entries, uint32_t max_entries, uint32_t *count);
 bool fat_list_dir(const fat_fs_t *fs, const fat_dir_entry_t *dir, fat_dir_entry_t *entries, uint32_t max_entries, uint32_t *count);
+bool fat_list_dir_page(const fat_fs_t *fs, const fat_dir_entry_t *dir, uint32_t start,
+                       fat_dir_entry_t *entries, uint32_t capacity, uint32_t *count, bool *more);
 bool fat_find_file(const fat_fs_t *fs, const char *name, fat_dir_entry_t *entry);
 bool fat_resolve_path(const fat_fs_t *fs, const char *path, fat_dir_entry_t *entry);
 bool fat_path_inode(const fat_fs_t *fs, const char *path, uint64_t *inode);

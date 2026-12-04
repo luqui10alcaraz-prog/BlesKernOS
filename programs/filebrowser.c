@@ -13,6 +13,8 @@
  */
 
 #include "../kernel/include/api.h"
+#include "../kernel/include/graphics_resources.h"
+#include "../sdk/include/bleskernos_lan_shares.h"
 #include <stdio.h>
 #include "system/desktop/file_progress.h"
 
@@ -132,6 +134,9 @@ typedef struct {
     uint32_t       *files_icon;
     uint32_t       *midamp_icon;
     uint32_t       *netscape_icon;
+    gui_image_t     shared_mark;
+    bool            have_shared_mark;
+    bk_lan_shares_t shares;
     /* doble clic en lista */
     uint32_t        last_list_click_tick;
     int             last_list_click_idx;
@@ -171,6 +176,7 @@ enum {
     FB_CONTEXT_NEW_FOLDER,
     FB_CONTEXT_REFRESH,
     FB_CONTEXT_EDIT,
+    FB_CONTEXT_SHARE,
 };
 
 static fb_state_t *g_fb = NULL;
@@ -488,6 +494,33 @@ static void fb_join_path(char *out, uint32_t capacity,
     }
     bk_runtime_strncpy(out + len, name ? name : "", capacity - len - 1);
 }
+static void fb_load_shares(fb_state_t *st) {
+    st->shares.enabled=false;st->shares.count=0;
+    int fd=bk_file_open(BK_LAN_SHARES_CONFIG,VFS_O_RDONLY);
+    if(fd<0)return;
+    int32_t length=bk_file_size(fd);
+    if(length>=8 && length<=(int32_t)BK_LAN_SHARES_DATA_MAX) {
+        uint8_t *data=bk_sys_alloc((uint32_t)length);
+        if(data) {
+            uint32_t used=0;
+            while(used<(uint32_t)length) {
+                int n=bk_file_read(fd,data+used,(uint32_t)length-used);
+                if(n<=0 || (uint32_t)n>(uint32_t)length-used)break;
+                used+=(uint32_t)n;
+            }
+            if(used==(uint32_t)length)(void)bk_lan_shares_decode(data,used,&st->shares);
+            bk_sys_free(data);
+        }
+    }
+    (void)bk_file_close(fd);
+}
+static bool fb_entry_is_shared(fb_state_t *st,const vfs_dir_entry_t *entry) {
+    if(st->drive_view || entry->type!=VFS_NODE_DIR || !st->shares.count)return false;
+    char path[VFS_MAX_PATH];fb_join_path(path,sizeof(path),st->cwd,entry->name);
+    for(uint32_t i=0;i<st->shares.count;i++)
+        if(bk_lan_share_name_equal(path,st->shares.entries[i].root))return true;
+    return false;
+}
 
 static void fb_draw_bmp_icon(gui_surface_t *s, int x, int y,
                              const uint32_t *pixels) {
@@ -520,48 +553,54 @@ static const char *fb_extension(const char *name) {
     return dot ? dot : "";
 }
 
-static bool fb_ext_is(const char *ext, const char *upper, const char *lower) {
-    return bk_runtime_strcmp(ext, upper) == 0 || bk_runtime_strcmp(ext, lower) == 0;
-}
-
-static bool fb_text_equal_nocase(const char *left, const char *right,
-                                 size_t length) {
+/* The directory entry, association buffer and literals are already readable
+ * by the client. A native comparison can also return zero on a buffer fault,
+ * which is indistinguishable from equality at the call site. */
+static bool fb_text_equal(const char *left, size_t length, const char *right,
+                          bool fold_case) {
     for (size_t i = 0; i < length; i++) {
         char a = left[i], b = right[i];
-        if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
-        if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
-        if (a != b) return false;
+        if (fold_case) {
+            if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+            if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+        }
+        if (!b || a != b) return false;
     }
-    return true;
+    return right[length] == '\0';
+}
+
+static bool fb_ext_is(const char *ext, const char *upper, const char *lower) {
+    size_t length = 0;
+    while (ext[length]) ++length;
+    return fb_text_equal(ext, length, upper, false) ||
+           fb_text_equal(ext, length, lower, false);
 }
 
 static bool fb_assoc_value(const fb_state_t *st, const char *name,
                            const char **value_out, size_t *length_out) {
-    const char *ext = fb_extension(name);
-    const char *line;
     if (!st || !st->associations || !name || !value_out || !length_out)
         return false;
-    line = (const char *)st->associations;
-    while (*line) {
+    const char *ext = fb_extension(name);
+    const char *extension = *ext == '.' ? ext + 1 : ext;
+    const char *line = (const char *)st->associations;
+    const char *limit = line + st->associations_size;
+    while (line < limit && *line) {
         const char *end = line, *eq = NULL;
-        while (*end && *end != '\r' && *end != '\n') {
+        while (end < limit && *end && *end != '\r' && *end != '\n') {
             if (*end == '=' && !eq) eq = end;
             end++;
         }
         if (eq) {
             size_t key_len = (size_t)(eq - line);
-            const char *extension = *ext == '.' ? ext + 1 : ext;
-            if ((key_len == bk_runtime_strlen(name) &&
-                 fb_text_equal_nocase(line, name, key_len)) ||
-                (key_len == bk_runtime_strlen(extension) &&
-                 fb_text_equal_nocase(line, extension, key_len))) {
+            if (fb_text_equal(line, key_len, name, true) ||
+                fb_text_equal(line, key_len, extension, true)) {
                 *value_out = eq + 1;
                 *length_out = (size_t)(end - (eq + 1));
                 return true;
             }
         }
         line = end;
-        while (*line == '\r' || *line == '\n') line++;
+        while (line < limit && (*line == '\r' || *line == '\n')) line++;
     }
     return false;
 }
@@ -592,7 +631,7 @@ static const uint32_t *fb_icon_for_entry(const fb_state_t *st,
             value_len = (size_t)(separator - value);
 #define FB_ASSOC(path, icon) \
                         if (value_len == sizeof(path) - 1 && \
-                            bk_runtime_strncmp(value, path, value_len) == 0 && \
+                            fb_text_equal(value, value_len, path, false) && \
                             (icon)) return (icon)
                         FB_ASSOC("/ICONS/SHELL.BMP", st->shell_icon);
                         FB_ASSOC("/ICONS/FILES.BMP", st->files_icon);
@@ -832,6 +871,7 @@ static bool fb_load_dir(fb_state_t *st) {
     uint32_t usable;
 
     if (!st) return false;
+    fb_load_shares(st);
     if (st->drive_view) {
         fb_load_drives(st);
         return true;
@@ -1506,6 +1546,18 @@ static void fb_context_cb(gui_window_t *window, uint32_t item_id,
             break;
         }
         case FB_CONTEXT_PROPERTIES: fb_open_properties(st); break;
+        case FB_CONTEXT_SHARE:
+            if(!st->drive_view && st->selected>=0 && (uint32_t)st->selected<st->entry_count &&
+               st->entries[st->selected].type==VFS_NODE_DIR &&
+               bk_runtime_strcmp(st->entries[st->selected].name,"..")) {
+                char path[VFS_MAX_PATH];
+                fb_join_path(path,sizeof(path),st->cwd,st->entries[st->selected].name);
+                if(!bk_app_launch("/SYSTEM/CONTROL/NETWORK.CPL",path)) {
+                    bk_runtime_strcpy(st->status,"No se pudo abrir la configuracion de red.");
+                    st->window->dirty=true;
+                } else kprintf("[FILEBROWSER] share-config-open\n");
+            }
+            break;
         case FB_CONTEXT_NEW_FOLDER: fb_btn_new_cb(window, 0); break;
         case FB_CONTEXT_REFRESH: fb_btn_refresh_cb(window, 0); break;
         default: break;
@@ -1526,7 +1578,8 @@ static void fb_open_context_menu(fb_state_t *st, int x, int y, int hit) {
     if (has_entry) {
         (void)bk_gui_window_context_add_item(st->window, FB_CONTEXT_OPEN,
             "@H5A216C13", true, fb_context_cb, st);
-        (void)bk_gui_window_context_add_item(st->window, FB_CONTEXT_EDIT,"Editar",can_copy,fb_context_cb,st);
+        if(st->entries[hit].type!=VFS_NODE_DIR)
+            (void)bk_gui_window_context_add_item(st->window, FB_CONTEXT_EDIT,"Editar",can_copy,fb_context_cb,st);
         (void)bk_gui_window_context_add_item(st->window, FB_CONTEXT_COPY,
             "@HAFCCD5E7", can_copy, fb_context_cb, st);
         (void)bk_gui_window_context_add_item(st->window, FB_CONTEXT_CUT,
@@ -1537,6 +1590,9 @@ static void fb_open_context_menu(fb_state_t *st, int x, int y, int hit) {
             "@H79252B86", can_copy, fb_context_cb, st);
         (void)bk_gui_window_context_add_item(st->window, FB_CONTEXT_PROPERTIES,
             "@H1933FA0F", true, fb_context_cb, st);
+        if(can_copy && st->entries[hit].type==VFS_NODE_DIR && bk_runtime_strcmp(st->cwd,BK_TRASH_FILES))
+            (void)bk_gui_window_context_add_item(st->window,FB_CONTEXT_SHARE,
+                "Compartir...",true,fb_context_cb,st);
     }
     (void)bk_gui_window_context_add_item(st->window, FB_CONTEXT_PASTE,
         "@H0362F7D4", !st->drive_view && g_fb_clipboard[0], fb_context_cb, st);
@@ -1789,6 +1845,10 @@ static void fb_paint_list(gui_surface_t *surface, fb_state_t *st) {
             fb_draw_tile_name(surface, ex + 4, ey + 39, e->name,
                               sel ? FB_COLOR_TEXTSEL : FB_COLOR_TEXT,
                               (gui_rect_t){ex + 3, ey + 37, FB_TILE_W - 10, 24});
+        }
+        if(st->have_shared_mark && fb_entry_is_shared(st,e)) {
+            int mark_x=st->list_view ? ex+19 : ex+(FB_TILE_W-FB_ICON_SIZE)/2+17;
+            bk_gui_surface_draw_image(surface,(gui_rect_t){mark_x,ey+19,16,16},list,&st->shared_mark);
         }
     }
     bk_gui_scrollbar_paint_vertical(surface, &scrollbar);
@@ -2177,6 +2237,7 @@ static void fb_cleanup(fb_state_t *st) {
     if (st->entries) bk_sys_free(st->entries);
     if (st->entry_drive) bk_sys_free(st->entry_drive);
     if (st->entry_mount) bk_sys_free(st->entry_mount);
+    if(st->have_shared_mark)bk_gui_image_free(&st->shared_mark);
     if (g_fb == st) g_fb = NULL;
     bk_sys_free(st);
 }
@@ -2187,6 +2248,7 @@ void filebrowser_open_path(gui_desktop_t *desktop, const char *path) {
 
     st = (fb_state_t *)bk_sys_alloc_zero(sizeof(fb_state_t));
     if (!st) return;
+    st->have_shared_mark=bk_graphics_icon_load("16/Network",&st->shared_mark);
     st->desktop = desktop;
     st->selected = -1;
     st->list_view = false;
@@ -2287,6 +2349,9 @@ static void fb_main(void *argument) {
                                  "@H7CC1E2B3", fb_menu_cb, st);
         bk_gui_add_menu_item(st->window, help_menu, FB_MENU_ABOUT,
                                  "@H90A01076", fb_menu_cb, st);
+        system_memory_info_t memory;
+        if (bk_sys_memory_info(&memory) && memory.total_bytes > 16U * 1024U * 1024U)
+            bk_gui_window_set_compact_content(st->window, true);
         bk_gui_set_window_content(st->window, fb_content, st);
         bk_gui_set_window_event_handler(st->window, fb_window_event, st);
         bk_gui_set_window_min_size(st->window, 220, 150);
@@ -2363,6 +2428,7 @@ void bleskernos_program_main(gui_desktop_t *desktop) {
     if (!st) {
         bk_proc_exit();
     }
+    st->have_shared_mark=bk_graphics_icon_load("16/Network",&st->shared_mark);
 
     st->desktop = desktop;
     st->selected = -1;

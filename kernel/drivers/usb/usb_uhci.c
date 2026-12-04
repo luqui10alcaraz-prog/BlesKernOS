@@ -10,6 +10,10 @@
 #include "../../include/pic.h"
 #include "../../include/pit.h"
 
+static void usb_delay_ms(uint32_t ms);
+#include "../storage/usb_msc_scsi.h"
+#include "../storage/usb_msc_descriptors.h"
+
 /*
  * Minimal UHCI host-controller driver for USB 1.1 mass-storage devices.
  *
@@ -26,7 +30,7 @@
  */
 
 #define UHCI_MAX_CONTROLLERS 4
-#define UHCI_MAX_TD          128
+#define UHCI_MAX_TD          512
 #define UHCI_FRAME_COUNT     1024
 #define UHCI_FRAME_ALIGN     4096U
 #define UHCI_QH_ALIGN        16U
@@ -44,6 +48,8 @@
 #define UHCI_BULK_TIMEOUT_MS   10000U
 #define UHCI_CBW_TIMEOUT_MS      3000U
 #define UHCI_CSW_TIMEOUT_MS      3000U
+/* Cache flush completion may wait for the medium, unlike a ready CSW. */
+#define UHCI_SYNC_TIMEOUT_MS    10000U
 #define UHCI_FRAME_STALL_GUARD 50000000U
 #define USB_CONNECT_DEBOUNCE_MS  100U
 #define USB_RESET_ASSERT_MS       55U
@@ -289,6 +295,7 @@ typedef struct {
     uhci_qh_t *xfer_qh;
     uhci_td_t *term_td;
     uhci_td_t *td_pool;
+    uint32_t td_next;
     uint8_t *setup_buffer;
     uint8_t *control_buffer;
     uint8_t *bulk_buffer;
@@ -309,6 +316,9 @@ typedef struct {
     uint8_t interface_number;
     uint8_t interface_alternate;
     uint8_t max_lun;
+    usb_msc_disk_t disk;
+    usb_device_t *generic_device;
+    usb_endpoint_t *generic_in, *generic_out;
     uint16_t bulk_in_packet;
     uint16_t bulk_out_packet;
     uint8_t toggle_in;
@@ -327,7 +337,9 @@ static uint16_t uhci_port_addr(uhci_controller_t *hc, uint32_t port);
 static void uhci_log_port_state(uhci_controller_t *hc, const char *label);
 
 static uhci_controller_t g_uhci[UHCI_MAX_CONTROLLERS];
-static uhci_mass_device_t g_mass[UHCI_MAX_CONTROLLERS];
+#define USB_MASS_SLOTS 8U
+static uhci_mass_device_t g_mass[USB_MASS_SLOTS];
+static volatile uint32_t g_mass_reserved[USB_MASS_SLOTS];
 static uint32_t g_uhci_count = 0;
 static uint32_t g_uhci_fail_log_budget = 32;
 /* Las trazas completas BOT/TD son útiles al desarrollar el HCD, pero cada
@@ -349,8 +361,9 @@ static uint32_t g_usb_class_driver_count;
  * accidental reuse and any ambiguity between a C pointer and the physical
  * address fetched by the PCI bus master.
  *
- * Each frame-list row is exactly 4096 bytes, so all controller rows remain
- * 4 KiB aligned.  TD rows are 4096 bytes as well (128 * 32 bytes).
+ * Each frame-list row is exactly 4096 bytes. TD rows occupy 16 KiB
+ * (512 * 32 bytes); a bulk chain can cover 32 KiB without recycling TDs
+ * every 8 KiB. All arenas remain identity-mapped below the DMA limit.
  */
 static uint32_t g_uhci_frame_lists[UHCI_MAX_CONTROLLERS][UHCI_FRAME_COUNT]
     __attribute__((aligned(UHCI_FRAME_ALIGN)));
@@ -463,17 +476,9 @@ static uint16_t rd16(const void *p) {
     return (uint16_t)b[0] | ((uint16_t)b[1] << 8);
 }
 
-static uint32_t rd32be(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
 
-static void wr32be(uint8_t *p, uint32_t value) {
-    p[0] = (uint8_t)(value >> 24);
-    p[1] = (uint8_t)(value >> 16);
-    p[2] = (uint8_t)(value >> 8);
-    p[3] = (uint8_t)value;
-}
+
+
 
 static void wr32le(uint8_t *p, uint32_t value) {
     p[0] = (uint8_t)value;
@@ -483,11 +488,14 @@ static void wr32le(uint8_t *p, uint32_t value) {
 }
 
 static uhci_td_t *uhci_alloc_td(uhci_controller_t *hc) {
-    for (uint32_t i = 0; i < UHCI_MAX_TD; i++) {
+    uint32_t i = hc->td_next;
+    for (uint32_t checked = 0; checked < UHCI_MAX_TD; checked++,
+         i = (i + 1U) % UHCI_MAX_TD) {
         if (!hc->td_pool[i].used) {
             kmemset(&hc->td_pool[i], 0, sizeof(hc->td_pool[i]));
             hc->td_pool[i].used = true;
             hc->td_pool[i].link = UHCI_LINK_TERM;
+            hc->td_next = (i + 1U) % UHCI_MAX_TD;
             return &hc->td_pool[i];
         }
     }
@@ -814,7 +822,12 @@ static bool uhci_wait_frame_advance(uhci_controller_t *hc,
             /* Quiescence still requires two actual USB frames before freeing
              * TDs. Give other tasks the CPU while the controller advances. */
             if (pit_get_ticks() - started > pit_get_frequency_hz() / 10U + 1U) return false;
-            task_sleep(1U);
+            /* A normal two-frame retirement lasts 1-2 ms. Sleeping a
+             * 10-ms PIT tick here dominates small filesystem operations.
+             * Poll briefly with interrupts/preemption enabled, then yield
+             * if the controller is genuinely taking longer. */
+            if (pit_get_ticks() - started >= 2U) task_sleep(1U);
+            else __asm__ volatile ("pause");
         } else __asm__ volatile ("pause");
     }
     return false;
@@ -923,10 +936,11 @@ static bool uhci_run_chain(uhci_controller_t *hc, uhci_td_t *head,
             timed_out = true;
             break;
         }
-        /* HID NAKs and hub control requests both wait for USB frames.
-         * Busy-polling their ports consumed a large fraction of the vCPU.
-         * Keep the queue/TDs owned and intact; only relinquish CPU time. */
-        if (cooperative) task_sleep(1U);
+        /* Give ready small transfers two USB frames to complete without
+         * rounding every CBW/DATA/CSW to a 10-ms PIT sleep. Long transfers
+         * and persistent HID NAKs still relinquish CPU time with ownership
+         * and retirement fences intact. */
+        if (cooperative && elapsed_ms >= 2U) task_sleep(1U);
         else __asm__ volatile ("pause");
     }
 
@@ -1680,6 +1694,14 @@ static bool uhci_bulk_unlocked(uhci_mass_device_t *dev, bool in, void *data,
 static bool uhci_bulk(uhci_mass_device_t *dev, bool in, void *data,
                       uint32_t len, const char *stage,
                       uint32_t timeout_ms, uint32_t *actual_len) {
+    if (dev && dev->generic_device) {
+        usb_endpoint_t *ep = in ? dev->generic_in : dev->generic_out;
+        (void)stage;
+        bool ok = usb_endpoint_transfer(dev->generic_device,ep,data,len,actual_len,timeout_ms);
+        dev->toggle_in=dev->generic_in->toggle;dev->toggle_out=dev->generic_out->toggle;
+        return ok;
+    }
+
     bool ok;
     if (!dev || !dev->hc || !uhci_transfer_lock(dev->hc)) return false;
     ok = uhci_bulk_unlocked(dev, in, data, len, stage, timeout_ms,
@@ -1691,6 +1713,12 @@ static bool uhci_bulk(uhci_mass_device_t *dev, bool in, void *data,
 static bool usb_clear_halt(uhci_mass_device_t *dev, uint8_t endpoint) {
     bool ok;
     if (!dev || !dev->hc) return false;
+    if (dev->generic_device) {
+        usb_endpoint_t *ep = endpoint & USB_DIR_IN ? dev->generic_in : dev->generic_out;
+        bool cleared=usb_clear_endpoint_halt(dev->generic_device,ep);
+        dev->toggle_in=dev->generic_in->toggle;dev->toggle_out=dev->generic_out->toggle;
+        return cleared;
+    }
     ok = usb_request(dev->hc, dev->addr, dev->max_packet0, false,
                      RT_HOST_TO_DEV | RT_STANDARD | RT_ENDPOINT,
                      REQ_CLEAR_FEATURE, USB_FEATURE_ENDPOINT_HALT,
@@ -1709,7 +1737,10 @@ static bool usb_msc_get_max_lun(uhci_mass_device_t *dev) {
     bool ok;
 
     if (!dev || !dev->hc) return false;
-    ok = usb_request_quiet(dev->hc, dev->addr, dev->max_packet0, false,
+    ok = dev->generic_device ?
+        usb_control_transfer(dev->generic_device,RT_DEV_TO_HOST|RT_CLASS|RT_INTERFACE,
+            MSC_REQ_GET_MAX_LUN,0,dev->interface_number,&max_lun,1U) :
+        usb_request_quiet(dev->hc, dev->addr, dev->max_packet0, false,
                            RT_DEV_TO_HOST | RT_CLASS | RT_INTERFACE,
                            MSC_REQ_GET_MAX_LUN, 0,
                            dev->interface_number, 1, &max_lun);
@@ -1734,7 +1765,10 @@ static bool usb_msc_reset_recovery(uhci_mass_device_t *dev) {
     bool ok;
     if (!dev || !dev->hc) return false;
 
-    ok = usb_request(dev->hc, dev->addr, dev->max_packet0, false,
+    ok = dev->generic_device ?
+        usb_control_transfer(dev->generic_device,RT_HOST_TO_DEV|RT_CLASS|RT_INTERFACE,
+            MSC_REQ_RESET,0,dev->interface_number,NULL,0U) :
+        usb_request(dev->hc, dev->addr, dev->max_packet0, false,
                      RT_HOST_TO_DEV | RT_CLASS | RT_INTERFACE,
                      MSC_REQ_RESET, 0, dev->interface_number, 0, NULL);
     kprintf("  [USB-BOT] reset settle %u ms antes de CLEAR_FEATURE\n",
@@ -1742,8 +1776,8 @@ static bool usb_msc_reset_recovery(uhci_mass_device_t *dev) {
     usb_delay_ms(MSC_RESET_PRE_CLEAR_MS);
     ok = usb_clear_halt(dev, dev->bulk_in) && ok;
     ok = usb_clear_halt(dev, dev->bulk_out) && ok;
-    uhci_outw((uint16_t)(dev->hc->io_base + UHCI_USBSTS),
-              UHCI_STS_CLEAR);
+    if (!dev->generic_device)
+        uhci_outw((uint16_t)(dev->hc->io_base + UHCI_USBSTS), UHCI_STS_CLEAR);
     usb_delay_ms(MSC_RESET_POST_CLEAR_MS);
     kprintf("  [USB-BOT] reset-recovery=%s toggles IN=0 OUT=0\n",
             ok ? "ok" : "fallo");
@@ -1751,13 +1785,13 @@ static bool usb_msc_reset_recovery(uhci_mass_device_t *dev) {
 }
 
 static bool usb_msc_receive_csw(uhci_mass_device_t *dev,
-                                usb_msc_csw_t *csw) {
+                                usb_msc_csw_t *csw, uint32_t timeout_ms) {
     uint32_t actual = 0;
 
     if (!dev || !csw) return false;
     kmemset(csw, 0, sizeof(*csw));
     if (uhci_bulk(dev, true, csw, sizeof(*csw), "MSC-CSW-IN",
-                  UHCI_CSW_TIMEOUT_MS, &actual)) {
+                  timeout_ms, &actual)) {
         if (actual == sizeof(*csw)) return true;
         kprintf("  [USB-BOT] CSW truncado actual=%u esperado=%u\n",
                 actual, sizeof(*csw));
@@ -1771,7 +1805,7 @@ static bool usb_msc_receive_csw(uhci_mass_device_t *dev,
     kmemset(csw, 0, sizeof(*csw));
     actual = 0;
     if (!uhci_bulk(dev, true, csw, sizeof(*csw), "MSC-CSW-RETRY",
-                   UHCI_CSW_TIMEOUT_MS, &actual))
+                   timeout_ms, &actual))
         return false;
     if (actual != sizeof(*csw)) {
         kprintf("  [USB-BOT] CSW retry truncado actual=%u esperado=%u\n",
@@ -1779,6 +1813,18 @@ static bool usb_msc_receive_csw(uhci_mass_device_t *dev,
         return false;
     }
     return true;
+}
+
+/* Keep the post-CBW settling interval used by old flash devices, but measure
+ * it with the controller's 1-ms frames. usb_delay_ms(1) rounds to a PIT tick
+ * (up to 10 ms on P6), once for every READ/SENSE/cache command. Two frame
+ * boundaries guarantee at least one complete millisecond regardless of phase.
+ * This short wait never sleeps a whole scheduler tick. */
+static bool uhci_msc_post_cbw_wait(uhci_mass_device_t *dev) {
+    if (!dev || !dev->hc || !dev->hc->ready) return false;
+    uint16_t start = uhci_inw((uint16_t)(dev->hc->io_base + UHCI_FRNUM));
+    return uhci_wait_frame_advance(dev->hc, start,
+                                   MSC_POST_CBW_DELAY_MS + 1U, false);
 }
 
 static bool usb_msc_command(uhci_mass_device_t *dev, const uint8_t *cmd,
@@ -1804,8 +1850,8 @@ static bool usb_msc_command(uhci_mass_device_t *dev, const uint8_t *cmd,
        transfer length is zero.  BOT says the bit is ignored in that case,
        but using the mature-driver convention makes TUR diagnostics match. */
     cbw[12] = in ? USB_DIR_IN : 0;
-    cbw[13] = 0;
-    cbw[14] = cmd_len;
+    cbw[13] = dev->disk.lun;
+    cbw[14] = (dev->disk.subclass==4U || dev->disk.subclass==5U) && cmd_len<12U ? 12U : cmd_len;
     kmemcpy(cbw + 15, cmd, cmd_len);
 
     if (trace)
@@ -1824,16 +1870,14 @@ static bool usb_msc_command(uhci_mass_device_t *dev, const uint8_t *cmd,
         if (trace)
             kprintf("  [USB-BOT] post-CBW delay %u ms\n",
                     MSC_POST_CBW_DELAY_MS);
-        usb_delay_ms(MSC_POST_CBW_DELAY_MS);
+        if (!uhci_msc_post_cbw_wait(dev)) return false;
     }
     if (data_len && !uhci_bulk(dev, in, data, data_len,
                                in ? "MSC-DATA-IN" : "MSC-DATA-OUT",
                                UHCI_BULK_TIMEOUT_MS, &data_actual)) {
-        if (in && data_actual == 0U) {
-            dev->last_csw_status = 0xFDU;
-            kprintf("  [USB-BOT] DATA IN NAK/timeout sin bytes; reset recovery directo\n");
-            return false;
-        }
+        /* Zero bytes can also mean DATA STALL on an unsupported SCSI
+         * command. Its CSW must still be read before deciding to reset;
+         * otherwise REQUEST SENSE loses the reason needed by cache probes. */
         /* A DATA STALL is a command-level outcome in BOT, not yet proof
            that the transport is lost.  Clear that pipe and still request
            the command's CSW; its status/residue decides what follows. */
@@ -1843,7 +1887,9 @@ static bool usb_msc_command(uhci_mass_device_t *dev, const uint8_t *cmd,
                 in ? "IN" : "OUT");
         if (!usb_clear_halt(dev, endpoint)) return false;
     }
-    if (!usb_msc_receive_csw(dev, &csw))
+    uint32_t csw_timeout = cmd[0] == 0x35U || cmd[0] == 0x91U
+        ? UHCI_SYNC_TIMEOUT_MS : UHCI_CSW_TIMEOUT_MS;
+    if (!usb_msc_receive_csw(dev, &csw, csw_timeout))
         return false;
     if (csw.signature != CSW_SIGNATURE || csw.tag != tag ||
         csw.residue > data_len || csw.status > 2U) {
@@ -1868,21 +1914,21 @@ static bool usb_msc_command(uhci_mass_device_t *dev, const uint8_t *cmd,
         dev->last_csw_status = 0xFEU;
         return false;
     }
-    if (csw.residue != 0U && cmd[0] != SCSI_INQUIRY &&
-        cmd[0] != SCSI_REQUEST_SENSE) {
+    if (csw.residue != 0U && !usb_msc_scsi_short_reply(cmd[0])) {
         /* Our block-I/O commands require exact-length data.  Do not expose
            a partially filled sector as a successful read. */
         dev->last_csw_status = 0xFEU;
         return false;
     }
     if (data_len && data_actual != data_len &&
-        cmd[0] != SCSI_INQUIRY && cmd[0] != SCSI_REQUEST_SENSE) {
+        !usb_msc_scsi_short_reply(cmd[0])) {
         dev->last_csw_status = 0xFEU;
         kprintf("  [USB-BOT] DATA corto op=%x actual=%u esperado=%u\n",
                 cmd[0], data_actual, data_len);
         return false;
     }
-    if (data_len && data_actual == 0U) {
+    if (data_len && (data_actual == 0U ||
+        (in && !usb_msc_scsi_reply_valid(cmd[0],data,data_actual)))) {
         dev->last_csw_status = 0xFEU;
         return false;
     }
@@ -1907,118 +1953,30 @@ static bool usb_msc_command_retry(uhci_mass_device_t *dev,
     return false;
 }
 
-static bool usb_msc_request_sense(uhci_mass_device_t *dev) {
-    uint8_t cmd[6];
-    uint8_t data[18];
-
-    kmemset(cmd, 0, sizeof(cmd));
-    kmemset(data, 0, sizeof(data));
-    cmd[0] = SCSI_REQUEST_SENSE;
-    cmd[4] = sizeof(data);
-    if (!usb_msc_command_retry(dev, cmd, sizeof(cmd), true,
-                               data, sizeof(data)))
-        return false;
-    kprintf("  [USB-SCSI] sense response=%x key=%x asc=%x ascq=%x\n",
-            data[0] & 0x7FU, data[2] & 0x0FU, data[12], data[13]);
-    return true;
+static bool usb_msc_scsi_command(void *context,const uint8_t *cmd,uint8_t length,
+                                  bool in,void *data,uint32_t size) {
+    return usb_msc_command_retry((uhci_mass_device_t *)context,cmd,length,in,data,size);
 }
-
-static bool usb_msc_inquiry(uhci_mass_device_t *dev) {
-    uint8_t cmd[6];
-    uint8_t data[36];
-
-    kmemset(cmd, 0, sizeof(cmd));
-    kmemset(data, 0, sizeof(data));
-    cmd[0] = SCSI_INQUIRY;
-    cmd[4] = sizeof(data);
-    if (!usb_msc_command_retry(dev, cmd, sizeof(cmd), true,
-                               data, sizeof(data))) {
-        if (dev->last_csw_status == 1U)
-            (void)usb_msc_request_sense(dev);
-        return false;
-    }
-    kprintf("  [USB-SCSI] inquiry type=%u removable=%u version=%x vendor=%x%x%x%x product=%x%x%x%x\n",
-            data[0] & 0x1FU, (data[1] >> 7) & 1U, data[2],
-            data[8], data[9], data[10], data[11],
-            data[16], data[17], data[18], data[19]);
-    return true;
-}
-
-static bool usb_msc_test_unit_ready_once(uhci_mass_device_t *dev) {
-    uint8_t cmd[6];
-
-    kmemset(cmd, 0, sizeof(cmd));
-    cmd[0] = SCSI_TEST_UNIT_READY;
-    return usb_msc_command_retry(dev, cmd, sizeof(cmd), true, NULL, 0);
-}
-
-static bool usb_msc_wait_ready(uhci_mass_device_t *dev) {
-    for (uint32_t retry = 0; retry < 5; retry++) {
-        if (usb_msc_test_unit_ready_once(dev))
-            return true;
-        if (dev->last_csw_status == 1U)
-            (void)usb_msc_request_sense(dev);
-        else
-            return false;
-        usb_delay_ms(100U * (retry + 1U));
-    }
-    return false;
-}
-
 static bool usb_msc_read_capacity(uhci_mass_device_t *dev) {
-    uint8_t cmd[10];
-    uint8_t data[8];
-    bool inquiry_ok;
-    bool tur_ok;
-
-    /*
-     * Start with a no-data command.  ReactOS builds TEST UNIT READY as a
-     * normal 6-byte BOT command with zero transfer length, so this tells us
-     * whether CBW->CSW works independently from the DATA-IN TD path.
-     */
-    tur_ok = usb_msc_test_unit_ready_once(dev);
-    kprintf("  [USB-SCSI] TUR inicial %s\n", tur_ok ? "OK" : "fallo");
-    if (!tur_ok && dev->last_csw_status == 1U)
-        (void)usb_msc_request_sense(dev);
-
-    inquiry_ok = usb_msc_inquiry(dev);
-    if (!inquiry_ok)
-        kprintf("  [USB-SCSI] INQUIRY fallo; prueba TUR/capacity igualmente\n");
-    if (!tur_ok && !usb_msc_wait_ready(dev))
-        kprintf("  [USB-SCSI] unidad aun no ready; prueba READ CAPACITY\n");
-    if (!inquiry_ok) {
-        usb_delay_ms(250);
-        if (usb_msc_inquiry(dev))
-            kprintf("  [USB-SCSI] INQUIRY recuperado tras TUR\n");
-    }
-    kmemset(cmd, 0, sizeof(cmd));
-    cmd[0] = SCSI_READ_CAPACITY10;
-    for (uint32_t retry = 0; retry < 4; retry++) {
-        kmemset(data, 0, sizeof(data));
-        if (usb_msc_command_retry(dev, cmd, sizeof(cmd), true,
-                                  data, sizeof(data))) {
-            dev->sectors = rd32be(data) + 1U;
-            return rd32be(data + 4) == BLOCK_SECTOR_SIZE &&
-                   dev->sectors != 0;
+    for (uint32_t lun=0;lun<=dev->max_lun;lun++) {
+        dev->disk.lun=(uint8_t)lun;
+        if (usb_msc_scsi_probe(&dev->disk,dev,usb_msc_scsi_command)) {
+            dev->sectors=dev->disk.sectors;return true;
         }
-        if (dev->last_csw_status == 1U)
-            (void)usb_msc_request_sense(dev);
-        usb_delay_ms(100U * (retry + 1U));
+        kprintf("[USB:MEDIA] UHCI/generic lun=%u no disponible sense=%x/%x/%x\n",
+            lun,dev->disk.sense_key,dev->disk.asc,dev->disk.ascq);
     }
     return false;
 }
-
-static bool usb_msc_rw(uhci_mass_device_t *dev, uint32_t lba,
-                       uint8_t count, void *buffer, bool write) {
-    uint8_t cmd[10];
-    if (!count || !buffer) return false;
-    kmemset(cmd, 0, sizeof(cmd));
-    cmd[0] = write ? SCSI_WRITE10 : SCSI_READ10;
-    wr32be(cmd + 2, lba);
-    cmd[7] = 0;
-    cmd[8] = count;
-    return usb_msc_command_retry(dev, cmd, sizeof(cmd), !write, buffer,
-                                 (uint32_t)count * BLOCK_SECTOR_SIZE);
+static bool usb_msc_rw(uhci_mass_device_t *dev,uint32_t lba,uint8_t count,
+                       void *buffer,bool write) {
+    if (!usb_msc_scsi_rw(&dev->disk,dev,usb_msc_scsi_command,lba,count,buffer,write)) return false;
+    if (write && !usb_msc_scsi_sync(&dev->disk,dev,usb_msc_scsi_command)) {
+        kprintf("[USB:SYNC] fallo dev=%s lun=%u sense=%x/%x/%x\n",
+                dev->name,dev->disk.lun,dev->disk.sense_key,dev->disk.asc,dev->disk.ascq);
+        return false;
+    }
+    return true;
 }
 
 static uint32_t g_uhci_block_read_failures = 0;
@@ -2112,12 +2070,13 @@ static void usb_core_disconnect(usb_device_t *device) {
     id = device->id;
     /* Storage isn't a class callback here: retire block slot before the
      * controller can reuse its BOT state for another device. */
-    for (uint32_t i = 0; i < UHCI_MAX_CONTROLLERS; ++i) {
+    for (uint32_t i = 0; i < USB_MASS_SLOTS; ++i) {
         uhci_mass_device_t *mass = &g_mass[i];
         if (mass->registered && mass->hc == device->hcd_private &&
             mass->addr == device->address) {
             (void)block_unregister(mass->name);
             mass->registered = false;
+            __sync_lock_release(&g_mass_reserved[i]);
             kprintf("  [USB] %s: bloque retirado\n", mass->name);
         }
     }
@@ -2366,55 +2325,48 @@ bool usb_set_interface(usb_device_t *device, uint8_t interface_number,
         REQ_SET_INTERFACE, alternate_setting, interface_number, NULL, 0);
 }
 
-static int32_t usb_core_hc_index(uhci_controller_t *hc) {
-    for (uint32_t i = 0; i < UHCI_MAX_CONTROLLERS; i++)
-        if (&g_uhci[i] == hc) return (int32_t)i;
-    return -1;
-}
-
-static bool usb_core_attach_mass(usb_device_t *device,
-                                 usb_interface_t *interface) {
-    int32_t hc_index;
-    uhci_mass_device_t *mass;
-    usb_endpoint_t *bulk_in;
-    usb_endpoint_t *bulk_out;
-    if (!device || !interface || interface->class_code != USB_CLASS_MASS_STORAGE ||
-        interface->subclass != USB_SUBCLASS_SCSI ||
-        interface->protocol != USB_PROTOCOL_BULK_ONLY) return false;
-    hc_index = usb_core_hc_index((uhci_controller_t *)device->hcd_private);
-    if (hc_index < 0) return false;
-    mass = &g_mass[hc_index];
-    if (mass->registered || (mass->name[0] && vfs_volume_busy(mass->name))) return false;
-    bulk_in = usb_interface_endpoint(interface, USB_EP_BULK, true, 0);
-    bulk_out = usb_interface_endpoint(interface, USB_EP_BULK, false, 0);
+static bool usb_core_attach_mass(usb_device_t *device,usb_interface_t *interface) {
+    if (!device || !device->connected || device->speed==USB_SPEED_LOW ||
+        !interface || interface->claimed || interface->class_code!=USB_CLASS_MASS_STORAGE ||
+        !usb_msc_scsi_subclass(interface->subclass) ||
+        interface->protocol!=USB_PROTOCOL_BULK_ONLY) return false;
+    usb_endpoint_t *bulk_in=usb_interface_endpoint(interface,USB_EP_BULK,true,0);
+    usb_endpoint_t *bulk_out=usb_interface_endpoint(interface,USB_EP_BULK,false,0);
     if (!bulk_in || !bulk_out) return false;
-    kmemset(mass, 0, sizeof(*mass));
-    mass->hc = (uhci_controller_t *)device->hcd_private;
-    mass->addr = device->address;
-    mass->max_packet0 = device->max_packet0;
-    mass->bulk_in = bulk_in->address;
-    mass->bulk_out = bulk_out->address;
-    mass->interface_number = interface->number;
-    mass->interface_alternate = interface->alternate;
-    mass->bulk_in_packet = bulk_in->max_packet;
-    mass->bulk_out_packet = bulk_out->max_packet;
-    if (!usb_msc_get_max_lun(mass) || !usb_msc_reset_recovery(mass) ||
-        !usb_msc_read_capacity(mass) || !usb_choose_name(mass->name)) {
-        kmemset(mass, 0, sizeof(*mass));
-        return false;
+    for (uint32_t i=0;i<USB_MASS_SLOTS;i++)
+        if (g_mass[i].registered && g_mass[i].hc==device->hcd_private &&
+            g_mass[i].addr==device->address && g_mass[i].interface_number==interface->number)
+            return false; /* one active alternate per physical interface */
+    uint32_t slot;
+    for (slot=0;slot<USB_MASS_SLOTS;slot++)
+        if (!g_mass[slot].registered &&
+            (!g_mass[slot].name[0] || !vfs_volume_busy(g_mass[slot].name)) &&
+            __sync_bool_compare_and_swap(&g_mass_reserved[slot],0U,1U)) break;
+    if (slot==USB_MASS_SLOTS) return false;
+    uhci_mass_device_t *mass=&g_mass[slot];
+    kmemset(mass,0,sizeof(*mass));
+    mass->hc=(uhci_controller_t *)device->hcd_private;
+    mass->addr=device->address;mass->max_packet0=device->max_packet0;
+    mass->bulk_in=bulk_in->address;mass->bulk_out=bulk_out->address;
+    mass->interface_number=interface->number;mass->interface_alternate=interface->alternate;
+    mass->disk.subclass=interface->subclass;
+    mass->bulk_in_packet=bulk_in->max_packet;mass->bulk_out_packet=bulk_out->max_packet;
+    if (device->host_ops) {
+        mass->generic_device=device;mass->generic_in=bulk_in;mass->generic_out=bulk_out;
     }
-    if (!block_register_ex(mass->name, BLOCK_DEVICE_USB, mass->sectors,
-                           BLOCK_SECTOR_SIZE, false, mass,
-                           usb_block_read)) {
-        kmemset(mass, 0, sizeof(*mass));
-        return false;
-    }
-    block_set_writer(mass->name, usb_block_write);
-    mass->registered = true;
-    interface->claimed = true;
-    kprintf("  [USB] %s: UHCI mass storage %u sectores\n",
-            mass->name, mass->sectors);
+    if ((interface->alternate && !usb_set_interface(device,interface->number,interface->alternate)) ||
+        !usb_msc_get_max_lun(mass) || !usb_msc_reset_recovery(mass) ||
+        !usb_msc_read_capacity(mass) || !usb_choose_name(mass->name)) goto failed;
+    if (!block_register_ex(mass->name,BLOCK_DEVICE_USB,mass->sectors,
+            BLOCK_SECTOR_SIZE,mass->disk.read_only,mass,usb_block_read)) goto failed;
+    if (!mass->disk.read_only) block_set_writer(mass->name,usb_block_write);
+    mass->registered=true;interface->claimed=true;
+    kprintf("[USB] %s: %s mass storage %u sectores lun=%u\n",mass->name,
+        device->host_ops?"generic/OHCI":"UHCI",mass->sectors,mass->disk.lun);
     return true;
+failed:
+    kmemset(mass,0,sizeof(*mass));__sync_lock_release(&g_mass_reserved[slot]);
+    return false;
 }
 
 static void usb_core_parse_config(usb_device_t *device,
@@ -2493,6 +2445,9 @@ usb_device_t *usb_host_publish(void *host, const usb_host_ops_t *ops,
     device->connected = true;
     kprintf("  [USB] HCD dev=%u addr=%u vid=%x pid=%x intf=%u\n",
         device->id, address, device->vendor_id, device->product_id, device->interface_count);
+    if (speed!=USB_SPEED_HIGH)
+        for (uint32_t i=0;i<device->interface_count;i++)
+            (void)usb_core_attach_mass(device,&device->interfaces[i]);
     usb_core_probe_device(device);
     return device;
 }
@@ -2527,7 +2482,7 @@ static usb_device_t *usb_core_enumerate(uhci_controller_t *hc,
                                         uint8_t depth,
                                         usb_speed_t speed) {
     usb_device_desc_t descriptor;
-    uint8_t config[512];
+    uint8_t config[2048];
     usb_config_desc_t *config_descriptor = (usb_config_desc_t *)config;
     usb_device_t *device;
     uint8_t address;
@@ -2578,7 +2533,7 @@ static usb_device_t *usb_core_enumerate(uhci_controller_t *hc,
         }
     }
     if (has_acm && !has_ecm && descriptor.configs > 1U) {
-        uint8_t alternate[512];
+        uint8_t alternate[2048];
         for (uint8_t n = 1U; n < descriptor.configs && n < 8U; n++) {
             kmemset(alternate, 0, sizeof(alternate));
             if (!usb_request(hc, address, descriptor.max_packet0, low_speed,
@@ -2596,6 +2551,20 @@ static usb_device_t *usb_core_enumerate(uhci_controller_t *hc,
                 }
             }
             if (has_ecm) break;
+        }
+    }
+    usb_msc_interface_t storage;
+    if (!usb_msc_select_interface(config,total_length,64U,&storage) && descriptor.configs>1U) {
+        uint8_t alternate[2048];
+        for (uint8_t n=1U;n<descriptor.configs && n<8U;n++) {
+            if (!usb_request(hc,address,descriptor.max_packet0,low_speed,
+                0x80U,REQ_GET_DESC,(DESC_CONFIG<<8)|n,0U,9U,alternate)) continue;
+            uint16_t size=rd16(alternate+2U);
+            if (size<9U || size>sizeof(alternate) ||
+                !usb_request(hc,address,descriptor.max_packet0,low_speed,
+                    0x80U,REQ_GET_DESC,(DESC_CONFIG<<8)|n,0U,size,alternate) ||
+                !usb_msc_select_interface(alternate,size,64U,&storage)) continue;
+            kmemcpy(config,alternate,size);total_length=size;break;
         }
     }
     if (descriptor.len != 18U || descriptor.type != DESC_DEVICE ||
@@ -2630,7 +2599,7 @@ static usb_device_t *usb_core_enumerate(uhci_controller_t *hc,
             device->vendor_id, device->product_id,
             device->interface_count, depth);
     for (uint32_t i = 0; i < device->interface_count; i++)
-        if (usb_core_attach_mass(device, &device->interfaces[i])) break;
+        (void)usb_core_attach_mass(device, &device->interfaces[i]);
     usb_core_probe_device(device);
     return device;
 failed:
@@ -2879,7 +2848,7 @@ static bool __attribute__((unused)) usb_try_mass_storage(uhci_controller_t *hc,
             inside_picked = false;
             if (!picked_intf &&
                 id->intf_class == USB_CLASS_MASS_STORAGE &&
-                id->intf_subclass == USB_SUBCLASS_SCSI &&
+                usb_msc_scsi_subclass(id->intf_subclass) &&
                 id->intf_protocol == USB_PROTOCOL_BULK_ONLY) {
                 picked_intf = id;
                 inside_picked = true;
@@ -2965,6 +2934,7 @@ static bool __attribute__((unused)) usb_try_mass_storage(uhci_controller_t *hc,
     dev->bulk_out = bulk_out;
     dev->interface_number = picked_intf->number;
     dev->interface_alternate = picked_intf->alternate;
+    dev->disk.subclass=picked_intf->intf_subclass;
     dev->bulk_in_packet = bulk_in_packet;
     dev->bulk_out_packet = bulk_out_packet;
 
@@ -2983,10 +2953,10 @@ static bool __attribute__((unused)) usb_try_mass_storage(uhci_controller_t *hc,
     }
     if (!usb_choose_name(dev->name)) return false;
     if (!block_register_ex(dev->name, BLOCK_DEVICE_USB, dev->sectors,
-                           BLOCK_SECTOR_SIZE, false, dev,
+                           BLOCK_SECTOR_SIZE, dev->disk.read_only, dev,
                            usb_block_read))
         return false;
-    block_set_writer(dev->name, usb_block_write);
+    if (!dev->disk.read_only) block_set_writer(dev->name, usb_block_write);
     dev->registered = true;
     kprintf("  [USB] %s: UHCI mass storage %u sectores\n",
             dev->name, dev->sectors);

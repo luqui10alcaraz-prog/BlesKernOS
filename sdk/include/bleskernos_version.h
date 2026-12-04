@@ -1,0 +1,6 @@
+#ifndef BLESKERNOS_VERSION_H
+#define BLESKERNOS_VERSION_H
+
+#define BLESKERNOS_VERSION "0.10"
+
+#endif

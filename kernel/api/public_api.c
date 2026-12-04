@@ -13,6 +13,7 @@
 #include "../include/pci.h"
 #include "../include/perfmon.h"
 #include "../include/task.h"
+#include "../include/usercopy.h"
 #include "../include/language.h"
 #include "../include/vfs.h"
 #include "../include/vga.h"
@@ -97,6 +98,17 @@ bool bk_net_get_info(bk_net_info_t *info) {
     info->tx_packets = internal.tx_packets;
     info->rx_dropped = internal.rx_dropped;
     return true;
+}
+
+bool bk_net_get_counters(bk_net_counters_t *out) {
+    bk_net_counters_t counters;
+    if (!out) return false;
+    netdev_get_counters(&counters);
+    return copy_to_user(out, &counters, sizeof(counters));
+}
+bool bk_net_get_secondary_dns(uint8_t address[4]) {
+    uint8_t copy[4];
+    return address && network_get_secondary_dns(copy) && copy_to_user(address,copy,sizeof(copy));
 }
 
 bool bk_net_dhcp(uint32_t timeout_ms) {
@@ -282,6 +294,10 @@ bool bk_perf_snapshot(bk_perf_snapshot_t *snapshot, bool reset_interval) {
 int bk_perf_benchmark(bk_perf_benchmark_t *result) {
     return perfmon_run_benchmark_capture(
         (perfmon_benchmark_result_t *)result);
+}
+
+int bk_perf_benchmark_detailed(bk_perf_benchmark_detail_t *result, uint32_t size) {
+    return perfmon_benchmark_detailed(result, size);
 }
 
 uint32_t bk_device_block_count(void) {

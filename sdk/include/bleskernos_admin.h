@@ -53,7 +53,16 @@ typedef struct {
     uint32_t dhcp;
     char ip[32], mask[32], gateway[32], dns[32];
 } bk_network_profile_t;
+typedef struct {
+    bk_network_profile_t primary;
+    char dns_secondary[32];
+} bk_network_profile_v2_t;
 bool bk_network_profile_get(uint32_t index, bk_network_profile_t *out);
 bool bk_network_profile_apply(uint32_t profile, bool dhcp, const char *ip, const char *mask,
                               const char *gateway, const char *dns);
+bool bk_network_profile_get_v2(uint32_t index, bk_network_profile_v2_t *out);
+bool bk_network_profile_apply_v2(uint32_t profile, bool dhcp, const char *ip, const char *mask,
+                                 const char *gateway, const char *dns, const char *dns_secondary);
+bool bk_network_profile_install(bool enabled, bool dhcp, const char *ip, const char *mask,
+                                const char *gateway, const char *dns, const char *dns_secondary);
 #endif

@@ -104,10 +104,49 @@ static void bles_gfx_3d_close(bles_gfx_context *gfx) {
     gfx->gpu_fence=0;
     kernel_domains_exit(KDOMAIN_GFX);
 }
+/* Called with the per-description and GFX domain locks held.
+ * Copy the complete bounded vertex batch before calling the driver. */
+static int32_t bles_gfx_dual_locked(bles_gfx_context *gfx,uint32_t *p) {
+    p[7]=0;
+    int dst=bles_3d_slot(gfx,p[0]),a=bles_3d_slot(gfx,p[1]),b=bles_3d_slot(gfx,p[2]);
+    const uint32_t sampler=GFX3D_DRAW_LINEAR|GFX3D_DRAW_REPEAT_U|GFX3D_DRAW_REPEAT_V|GFX3D_DRAW_MIPMAP_NEAREST;
+    const uint32_t state=sampler|GFX3D_DRAW_DEPTH_TEST|GFX3D_DRAW_DEPTH_WRITE|
+        GFX3D_DRAW_DEPTH_FUNC_VALID|GFX3D_DRAW_DEPTH_FUNC_MASK;
+    if(dst<0 || a<0 || b<0 || dst==a || dst==b ||
+       !(gfx->gpu_surfaces[dst].flags&GFX3D_SURFACE_RENDER_TARGET) ||
+       !(gfx->gpu_surfaces[a].flags&GFX3D_SURFACE_TEXTURE) ||
+       !(gfx->gpu_surfaces[b].flags&GFX3D_SURFACE_TEXTURE) ||
+       p[4]<3U || p[4]>BLES_3D_DUAL_MAX_VERTICES || p[4]%3U ||
+       (p[5]&~state) || (p[6]&~sampler))return -BK_EINVAL;
+    uint32_t caps=gfx3d_capabilities();
+    if(!(caps&GFX3D_CAP_DUAL_TEXTURE_MODULATE) ||
+       (((p[5]|p[6])&GFX3D_DRAW_MIPMAP_NEAREST) && !(caps&GFX3D_CAP_DUAL_TEXTURE_MIPMAPS)))return -BK_EIO;
+    uint32_t bytes=p[4]*sizeof(gfx3d_vertex2_t);
+    if(!p[3])return -BK_EFAULT;
+    gfx3d_vertex2_t *v=kmalloc(bytes);
+    if(!v)return -BK_ENOMEM;
+    if(!copy_from_user(v,(void *)(uintptr_t)p[3],bytes)){kfree(v);return -BK_EFAULT;}
+    for(unsigned i=0;i<p[4];i++) {
+        const gfx3d_vertex_t *q=&v[i].first;
+        if(!(q->x>=-2048.0f && q->x<=2047.0f && q->y>=-2048.0f && q->y<=2047.0f &&
+             q->z>=0.0f && q->z<=1.0f && q->rhw>0.0f && q->rhw<=3.4e38f &&
+             q->u>=-32768.0f && q->u<=32768.0f && q->v>=-32768.0f && q->v<=32768.0f &&
+             v[i].u1>=-32768.0f && v[i].u1<=32768.0f &&
+             v[i].v1>=-32768.0f && v[i].v1<=32768.0f)) {
+            kfree(v);return -BK_EINVAL;
+        }
+    }
+    uint32_t fence=0;
+    bool ok=gfx3d_draw_triangles_dual(p[0],p[1],p[2],v,p[4],p[5],p[6],&fence);
+    kfree(v);
+    if(fence)gfx->gpu_fence=fence;
+    if(!ok)return -BK_EIO;
+    p[7]=fence;return 0;
+}
 static int32_t bles_gfx_3d_locked(bles_gfx_context *gfx,bles_gfx_3d_t *a) {
     uint32_t *p=a->p, fence=0; int slot;
     bool ok=false;
-    if(a->op==BLES_3D_CAPS) {p[0]=gfx3d_capabilities();return 0;}
+    if(a->op==BLES_3D_CAPS) {p[0]=gfx3d_capabilities();p[1]=BLES_3D_TRANSPORT_DUAL;return 0;}
     if(a->op==BLES_3D_CREATE) {
         if(!p[0] || !p[1] || p[0]>2048 || p[1]>2048 ||
            p[2]!=GFX3D_FORMAT_ARGB8888 || (p[3]&~(7U|0xf00U)))return -BK_EINVAL;
@@ -127,6 +166,7 @@ static int32_t bles_gfx_3d_locked(bles_gfx_context *gfx,bles_gfx_3d_t *a) {
         if(!gfx->gpu_fence)return 0;
         return gfx3d_wait_fence(gfx->gpu_fence)?0:-BK_EIO;
     }
+    if(a->op==BLES_3D_DRAW_DUAL)return bles_gfx_dual_locked(gfx,p);
     slot=bles_3d_slot(gfx,p[0]);if(slot<0)return -BK_EINVAL;
     if(a->op==BLES_3D_DESTROY) {
         ok=gfx3d_surface_destroy(p[0]);

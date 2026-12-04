@@ -17,7 +17,7 @@ def header(fd,boot_sectors=4096):
         if len(raw)!=512:raise ValueError('truncated BFS4 journal')
         h=struct.unpack_from('<7I',raw)
         if (h[0]==MAGIC and h[3]<=1 and h[4]<=LIMIT and
-            (h[3] or not h[4]) and h[5]==boot_sectors and h[6]==sectors and
+            (h[3] or not h[4]) and h[5]==boot_sectors and boot_sectors<h[6]<=sectors and
             crc(raw[:508])==struct.unpack_from('<I',raw,508)[0]):headers.append((h,raw))
     if headers:
         if len(headers)==1:return headers[0]
